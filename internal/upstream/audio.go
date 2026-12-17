@@ -137,12 +137,15 @@ func (u *OpenAIBackendAPI) Transcribe(ctx context.Context, data []byte, filename
 		}
 		defer response.Body.Close()
 		var payload struct {
-			Text string `json:"text"`
+			Text *string `json:"text"`
 		}
 		if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
 			return err
 		}
-		transcript = payload.Text
+		if payload.Text == nil {
+			return fmt.Errorf("转写服务未返回 text 字段")
+		}
+		transcript = *payload.Text
 		return nil
 	})
 	if err != nil {

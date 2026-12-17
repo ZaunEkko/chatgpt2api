@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -15,23 +16,26 @@ import (
 )
 
 type ModelEntry struct {
-	ID      string `json:"id"`
-	Type    string `json:"type,omitempty"`
-	Plan    string `json:"plan"`
-	Route   string `json:"route"`
-	Account int64  `json:"-"`
+	ID        string `json:"id"`
+	Type      string `json:"type,omitempty"`
+	Plan      string `json:"plan"`
+	Route     string `json:"route"`
+	Account   int64  `json:"-"`
+	RequestID string `json:"-"`
+	Preset    bool   `json:"preset,omitempty"`
 }
 
 type CatalogService struct {
-	accounts  *AccountService
-	proxy     *ProxyService
-	config    *config.Config
-	mu        sync.Mutex
-	expiresAt time.Time
-	signature [32]byte
-	entries   []ModelEntry
-	partial   bool
-	lookup    func(context.Context, repository.Account, string) ([]map[string]any, error)
+	accounts   *AccountService
+	proxy      *ProxyService
+	config     *config.Config
+	mu         sync.Mutex
+	refreshing chan struct{}
+	expiresAt  time.Time
+	signature  [32]byte
+	entries    []ModelEntry
+	partial    bool
+	lookup     func(context.Context, repository.Account, string) ([]map[string]any, error)
 }
 
 func NewCatalogService(accounts *AccountService, proxy *ProxyService, cfg *config.Config) *CatalogService {
@@ -87,6 +91,22 @@ func listedModels(rows []map[string]any) []string {
 	return result
 }
 
+// Web publishes both selectors (instant, thinking, fallback, etc.) and
+// concrete models. Keep the transport slug private to each account.
+var namedWebModel = regexp.MustCompile(`^gpt-[0-9]+(\.[0-9]+)?-[a-z][a-z0-9]*-wm$`)
+var webVersion = regexp.MustCompile(`^gpt-([0-9]+)-([0-9]+)(-mini|-instant|-thinking)?$`)
+var webSelector = regexp.MustCompile(`^gpt-[0-9]+(-[0-9]+)?(-(instant|thinking|mini|t-mini(-mini)?))?(-wm)?$`)
+
+func publicTextID(name string) string {
+	if matches := webVersion.FindStringSubmatch(name); matches != nil {
+		return "gpt-" + matches[1] + "." + matches[2] + matches[3]
+	}
+	if namedWebModel.MatchString(name) && !webSelector.MatchString(name) {
+		return strings.TrimSuffix(name, "-wm")
+	}
+	return name
+}
+
 func (s *CatalogService) discover(ctx context.Context, a repository.Account) ([]ModelEntry, bool) {
 	var entries []ModelEntry
 	add := func(id, kind, route string) {
@@ -124,17 +144,26 @@ func (s *CatalogService) discover(ctx context.Context, a repository.Account) ([]
 				continue
 			}
 		}
-		// A route offering generation but no tool IDs keeps its existing
-		// default transport alias. Never infer a named 2.5 or 2.6 variant.
+		// Chat catalogs often omit the entire Images API. Give eligible
+		// accounts explicit presets only in that case. A real list wins.
 		if imageQuota && !slices.ContainsFunc(ids, IsImageModel) {
-			add("gpt-image-2", "image", route)
+			presets := []string{"gpt-image-2"}
+			if route == "codex" && (a.Type == "plus" || a.Type == "pro") {
+				presets = append(presets, upstream.NativeImageVariants()...)
+			}
+			for _, name := range presets {
+				add(name, "image", route)
+				entries[len(entries)-1].Preset = true
+			}
 		}
+		paid := slices.Contains(paidPlans, a.Type)
+		named := paid && slices.ContainsFunc(ids, func(name string) bool { return strings.HasSuffix(name, "-wm") && publicTextID(name) != name })
 		for _, name := range ids {
 			if name == "gpt-tts" || name == "gpt-transcribe" {
 				continue
 			}
 			if strings.HasPrefix(name, "gpt-image-") {
-				if imageQuota {
+				if imageQuota && (!upstream.IsNativeImageVariant(name) || route == "codex") {
 					add(name, "image", route)
 				}
 			} else if route == "codex" {
@@ -142,7 +171,16 @@ func (s *CatalogService) discover(ctx context.Context, a repository.Account) ([]
 					add(name, "controller", route)
 				}
 			} else {
-				add(name, "", route)
+				// Free accounts can list paid work-mode selectors even when sending
+				// a turn requires an upgrade. Keep their normal chat models.
+				if !paid && strings.HasSuffix(name, "-wm") {
+					continue
+				}
+				if name == "research" || name == "gpt-instant-fallback" || strings.Contains(name, "-t-mini") || (named && webSelector.MatchString(name)) {
+					continue
+				}
+				add(publicTextID(name), "", route)
+				entries[len(entries)-1].RequestID = name
 			}
 		}
 	}
@@ -152,70 +190,108 @@ func (s *CatalogService) discover(ctx context.Context, a repository.Account) ([]
 // Check live pool membership even on cache hits. Key by account, credential,
 // route and availability, so replacing an account never inherits its catalog.
 func (s *CatalogService) Snapshot(ctx context.Context, refresh bool) ([]ModelEntry, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	accounts, err := s.accounts.repo.ActiveAccounts(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	h := sha256.New()
-	for _, a := range accounts {
-		fmt.Fprintf(h, "%d/%s/%s/%t/%t/%s/%s/%s\n", a.ID, a.Type, a.Status, a.IsCodex, a.Quota > 0, a.AccountID, a.AccessToken, a.Proxy)
-	}
-	var signature [32]byte
-	copy(signature[:], h.Sum(nil))
-	if signature != s.signature || time.Now().After(s.expiresAt) || refresh {
-		deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		var group sync.WaitGroup
-		sem := make(chan struct{}, 6)
-		rows := make([][]ModelEntry, len(accounts))
-		failed := make([]bool, len(accounts))
-		for i, a := range accounts {
-			if a.AccessToken == "" || a.Email == nil {
+	for {
+		accounts, err := s.accounts.repo.ActiveAccounts(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		h := sha256.New()
+		for _, a := range accounts {
+			fmt.Fprintf(h, "%d/%s/%s/%t/%t/%s/%s/%s\n", a.ID, a.Type, a.Status, a.IsCodex, a.Quota > 0, a.AccountID, a.AccessToken, a.Proxy)
+		}
+		var signature [32]byte
+		copy(signature[:], h.Sum(nil))
+
+		s.mu.Lock()
+		same := signature == s.signature
+		if same && !refresh && (time.Now().Before(s.expiresAt) || s.refreshing != nil && time.Now().Before(s.expiresAt.Add(20*time.Second))) {
+			entries, partial := s.entries, s.partial
+			s.mu.Unlock()
+			return s.filtered(entries, partial)
+		}
+		if done := s.refreshing; done != nil {
+			s.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			case <-done:
+				refresh = false
 				continue
 			}
-			group.Go(func() {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-deadline.Done():
-					failed[i] = true
-					return
-				}
-				rows[i], failed[i] = s.discover(deadline, a)
-			})
 		}
-		group.Wait()
-		if ctx.Err() != nil {
-			return nil, false, ctx.Err()
+		s.refreshing = make(chan struct{})
+		s.mu.Unlock()
+		entries, partial := s.collect(ctx, accounts)
+		s.mu.Lock()
+		err = ctx.Err()
+		if err == nil {
+			s.entries, s.partial, s.signature = entries, partial, signature
+			s.expiresAt = time.Now().Add(30 * time.Second)
 		}
-		s.entries = nil
-		for _, items := range rows {
-			s.entries = append(s.entries, items...)
+		close(s.refreshing)
+		s.refreshing = nil
+		s.mu.Unlock()
+		if err != nil {
+			return nil, false, err
 		}
-		s.partial = slices.Contains(failed, true)
-		s.signature = signature
-		s.expiresAt = time.Now().Add(30 * time.Second)
+		return s.filtered(entries, partial)
 	}
-	visible := make([]ModelEntry, 0, len(s.entries))
-	for _, e := range s.entries {
-		if !slices.Contains(s.config.DisabledModels, e.ID) {
+}
+
+// The network round trip runs outside the cache lock. Readers may reuse
+// the previous snapshot only if account membership and availability match.
+func (s *CatalogService) collect(ctx context.Context, accounts []repository.Account) ([]ModelEntry, bool) {
+	deadline, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var group sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	rows := make([][]ModelEntry, len(accounts))
+	failed := make([]bool, len(accounts))
+	for i, a := range accounts {
+		if a.AccessToken == "" || a.Email == nil {
+			continue
+		}
+		group.Go(func() {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-deadline.Done():
+				failed[i] = true
+				return
+			}
+			rows[i], failed[i] = s.discover(deadline, a)
+		})
+	}
+	group.Wait()
+
+	var entries []ModelEntry
+	for _, items := range rows {
+		entries = append(entries, items...)
+	}
+	return entries, slices.Contains(failed, true)
+}
+
+func (s *CatalogService) filtered(entries []ModelEntry, partial bool) ([]ModelEntry, bool, error) {
+	visible := make([]ModelEntry, 0, len(entries))
+	for _, e := range entries {
+		if !slices.Contains(s.config.DisabledModels, e.ID) && (e.RequestID == "" || !slices.Contains(s.config.DisabledModels, e.RequestID)) {
 			visible = append(visible, e)
 		}
 	}
-	return visible, s.partial, nil
+	return visible, partial, nil
 }
 
-func (s *CatalogService) textAccounts(ctx context.Context, id Identity, model string) ([]int64, error) {
+func (s *CatalogService) textAccounts(ctx context.Context, id Identity, model string) (map[int64]string, error) {
 	entries, _, err := s.Snapshot(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	ids := []int64{}
+	ids := map[int64]string{}
 	for _, e := range entries {
-		if e.Type == "" && e.ID == model && id.allowsEntry(e) {
-			ids = append(ids, e.Account)
+		if e.Type == "" && e.ID == publicTextID(model) && id.allowsEntry(e) {
+			if ids[e.Account] == "" || e.RequestID == model {
+				ids[e.Account] = e.RequestID
+			}
 		}
 	}
 	if len(ids) == 0 {
@@ -244,7 +320,18 @@ func (s *CatalogService) imageAccounts(ctx context.Context, id Identity, model s
 		if route == "codex" && controllers[e.Account] == "" {
 			continue
 		}
-		eligible[e.Account] = controllers[e.Account]
+		if route == "web" {
+			eligible[e.Account] = "auto"
+		} else {
+			eligible[e.Account] = controllers[e.Account]
+		}
+	}
+	if route == "web" {
+		for _, e := range entries {
+			if _, ok := eligible[e.Account]; ok && e.Type == "" && e.ID == publicTextID(s.config.DefaultModel) {
+				eligible[e.Account] = e.RequestID
+			}
+		}
 	}
 	if len(eligible) == 0 {
 		return nil, ErrModelDenied

@@ -39,6 +39,7 @@ func (h *CatalogHandler) list(c *gin.Context) {
 		}
 		if service.IsImageModel(id) {
 			item["type"] = "image"
+			item["route"] = service.ImageRoute(id)
 		}
 		if id == defaultImage || id == defaultText {
 			item["default"] = true
@@ -59,6 +60,7 @@ func (h *CatalogHandler) RegisterAdmin(router *gin.RouterGroup) {
 		seen := map[service.ModelEntry]bool{}
 		for _, e := range entries {
 			e.Account = 0
+			e.RequestID = ""
 			if e.ID == "auto" || seen[e] {
 				continue
 			}

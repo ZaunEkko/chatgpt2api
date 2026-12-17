@@ -97,6 +97,12 @@ func (h *AudioHandler) transcriptions(c *gin.Context) {
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
+	if strings.TrimSpace(text) == "" {
+		err = errors.New("没有识别到文字。请试听音频，确认有清晰的人声后重新录制或更换文件。")
+		callLog.Save("未识别到文字", "failed", map[string]any{"error": err.Error(), "chars": 0})
+		writeError(c, http.StatusUnprocessableEntity, err)
+		return
+	}
 	callLog.Save("语音转写完成", "success", map[string]any{"chars": len([]rune(text))})
 	if c.PostForm("response_format") == "text" {
 		c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(text))

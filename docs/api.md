@@ -13,6 +13,10 @@ curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $API_KEY"
 
 `data` 中的 `id` 可作为请求的 `model`。图片条目标有 `"type":"image"`，音频条目标有 `"type":"audio"`。列表为空时，请检查号池和密钥授权。模型的名称由账号返回的目录和本服务的线路别名共同决定，不能据此确认远端实际执行的内部版本。
 
+网页聊天展示规范名称，如 `gpt-5.6-luna`，服务会按账号还原请求 ID。图片条目的 `route` 区分 `web` 和 `codex`。`gpt-image-2` 对应网页，`codex-gpt-image-2` 对应 Codex。旧的套餐前缀仍可用于限定账号。
+
+账号目录没有列出具体图片模型时，Plus 和 Pro 的 Codex 线路提供 2.5、2.6 各自的 `-flare` 和 `-sunburst` 预设，例如 `gpt-image-2.6-flare`。这些名称直接请求对应的图片接口，失败不会改用默认版本。管理员需要分别授权，实际可用性取决于账号权限。
+
 ## 对话
 
 把 `MODEL` 设为上一步得到的对话模型 ID。要接收增量结果，在请求体中加入 `"stream":true`，curl 可配合 `-N`。
@@ -74,6 +78,8 @@ curl -fsS "$BASE/v1/audio/transcriptions" \
   -H "Authorization: Bearer $API_KEY" \
   -F 'model=gpt-transcribe' -F 'file=@speech.mp3'
 ```
+
+转写未识别到文字时返回 HTTP 422，错误说明见 `detail.error`。可先试听录音，确认有清晰的人声后再提交。
 
 ## 排查问题
 

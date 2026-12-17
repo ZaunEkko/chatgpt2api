@@ -94,10 +94,14 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 	output := strings.Builder{}
 	var err error
 	var eligible []int64
+	var requests map[int64]string
 	if backendModel != "auto" {
-		eligible, err = s.catalog.textAccounts(ctx, callLog.identity, backendModel)
+		requests, err = s.catalog.textAccounts(ctx, callLog.identity, backendModel)
 		if err != nil {
 			return "", err
+		}
+		for accountID := range requests {
+			eligible = append(eligible, accountID)
 		}
 	}
 	attempted, conversationID, email := map[string]bool{}, "", ""
@@ -120,10 +124,17 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		callLog.Update(map[string]any{"account_email": email})
 		callLog.Add("已选择上游账号", map[string]any{"account_email": email})
 		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+		requestID := backendModel
+		if requests != nil {
+			requestID = requests[account.ID]
+			if requestID == "" {
+				return "", ErrModelDenied
+			}
+		}
 		emitted := false
 		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
-		conversationID, err = client.StartConversation(ctx, messages, backendModel, effort, nil, search, func(value string) error {
+		conversationID, err = client.StartConversation(ctx, messages, requestID, effort, nil, search, func(value string) error {
 			emitted = true
 			if search {
 				raw += value
@@ -277,7 +288,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	}
 	codex := account.IsCodex && slices.Contains(routes, "codex") && slices.Contains(paidPlans, account.Type)
 	name, _, requestedRoute := imageAlias(request.Model)
-	webModel, toolModel := s.config.DefaultModel, name
+	webModel, toolModel := controller, name
 	if requestedRoute == "web" && name != "gpt-image-2" {
 		webModel = name
 	}

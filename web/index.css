@@ -1751,6 +1751,7 @@ ui-select > button > ui-icon[hidden] { display: none; }
 }
 
 .audio-preview { height: var(--control-md); }
+.mic-level { width: 5rem; height: 0.75rem; }
 
 .composer-audio {
   padding: var(--space-1) var(--space-2);

@@ -574,7 +574,7 @@ const recordIcons = { chat: "message-circle", image: "image", speech: "audio-lin
 
 Alpine.data("chat", () => {
   const retrying = new Set();
-  let followed, recorder;
+  let followed, recorder, stopMeter;
 
   return {
     modes: creationModes,
@@ -603,6 +603,7 @@ Alpine.data("chat", () => {
     models: [],
     model: "auto",
     imageModels: [],
+    imageRoutes: {},
     modelsReady: false,
     effort: "",
     webSearch: false,
@@ -612,6 +613,7 @@ Alpine.data("chat", () => {
     audioUrl: "",
     requestingMic: false,
     recording: false,
+    inputLevel: null,
     quota: null,
     settings: { ratio: "1:1", count: 1, quality: "auto", width:1024,height:1024 },
     input: "",
@@ -631,17 +633,18 @@ Alpine.data("chat", () => {
     destroy() {
       this.gone = true;
       this.closeSettings?.();
+      stopMeter?.();
       recorder?.stream.getTracks().forEach((track) => track.stop());
       this.setAudio(null);
     },
 
     async loadModels(initial = false) {
-      const result = await api("/v1/models?refresh=true");
+      const result = await api(initial ? "/v1/models" : "/v1/models?refresh=true");
       this.audioModels = result.data.filter(item => item.type === "audio").map(item => item.id);
       this.models = [...new Set(result.data.filter(item => !item.type).map(item => item.id))];
       if (this.models.length && Alpine.store("app").admin && !this.models.includes("auto")) this.models.unshift("auto");
       this.imageModels = result.data.filter(item => item.type === "image").map(item => item.id);
-      if (this.imageModels.includes("codex-gpt-image-2")) this.imageModels = this.imageModels.filter(id => id !== "plus-codex-gpt-image-2");
+      this.imageRoutes = Object.fromEntries(result.data.filter(item => item.type === "image").map(item => [item.id, item.route]));
       for (const items of [this.models, this.imageModels]) {
         const preferred = result.data.find(m => m.default && items.includes(m.id));
         if (preferred) items.unshift(...items.splice(items.indexOf(preferred.id), 1));
@@ -864,10 +867,11 @@ Alpine.data("chat", () => {
         }
         ({ id, messages: base } = await this.begin("transcription", "gpt-transcribe", file.name, [{ type: "audio_file", name: file.name, size: file.size }], {}));
         const { text } = await api("/v1/audio/transcriptions", { method: "POST", body: form });
+        if (!text?.trim()) throw new Error("没有识别到文字。请试听音频，或重新录音后再试。");
         await this.save(id, { messages: [...base, { role: "assistant", content: text }] });
         if (this.audio === file) this.setAudio(null);
       } catch (error) {
-        this.error = error.message;
+        if (!id || this.activeId !== id) this.error = error.message;
         if (id) await this.save(id, { messages: [...base, { role: "assistant", content: `转写失败：${error.message}` }] });
       } finally {
         this.loading = false;
@@ -891,6 +895,34 @@ Alpine.data("chat", () => {
       event.target.value = "";
     },
 
+    monitorInput(stream) {
+      if (!window.AudioContext) return;
+      let context;
+      try {
+        context = new AudioContext();
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 2048;
+        context.createMediaStreamSource(stream).connect(analyser);
+        const samples = new Float32Array(analyser.fftSize);
+        const timer = setInterval(() => {
+          if (context.state !== "running") return;
+          analyser.getFloatTimeDomainData(samples);
+          let peak = 0;
+          for (const sample of samples) peak = Math.max(peak, Math.abs(sample));
+          this.inputLevel = Math.min(100, Math.round(Math.sqrt(peak) * 100));
+        }, 100);
+        stopMeter = () => {
+          clearInterval(timer);
+          context.close().catch(() => {});
+          this.inputLevel = null;
+          stopMeter = null;
+        };
+      } catch {
+        // 浏览器不支持音量检测时，仍然允许录音。
+        context?.close().catch(() => {});
+      }
+    },
+
     async startRecording() {
       if (this.recording || this.requestingMic || this.loading) return;
       this.error = "";
@@ -907,6 +939,7 @@ Alpine.data("chat", () => {
         recorder = current;
         current.ondataavailable = event => { if (event.data.size) chunks.push(event.data); };
         current.onerror = () => {
+          stopMeter?.();
           this.error = "录音中断，请检查麦克风后重试。";
           stream.getTracks().forEach(track => track.stop());
           this.recording = false;
@@ -915,6 +948,7 @@ Alpine.data("chat", () => {
         current.onstop = () => {
           stream.getTracks().forEach(track => track.stop());
           if (this.gone || recorder !== current) return;
+          stopMeter?.();
           recorder = null;
           this.recording = false;
           const type = current.mimeType || chunks[0]?.type || "audio/webm";
@@ -923,6 +957,7 @@ Alpine.data("chat", () => {
         };
         current.start();
         this.recording = true;
+        this.monitorInput(stream);
       } catch (error) {
         stream?.getTracks().forEach(track => track.stop());
         this.error = error.message;
@@ -1067,7 +1102,7 @@ Alpine.data("chat", () => {
     },
 
     imageLabel(id) {
-      const channel = /^(codex-|plus-|team-|pro-)/.test(id) ? "Codex" : "网页";
+      const channel = this.imageRoutes[id] === "codex" ? "Codex" : "网页";
       return id.replace(/^codex-/, "") + " · " + channel;
     },
     setRatio(ratio) {
@@ -1078,6 +1113,14 @@ Alpine.data("chat", () => {
 
     text: (message) => typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
     parts: (message, type) => Array.isArray(message.content) ? message.content.filter((part) => part.type === type) : [],
+
+    assistantText(message, index) {
+      const previous = this.messages[index - 1];
+      if (typeof message.content === "string" && !message.content.trim() && previous && this.parts(previous, "audio_file").length) {
+        return "这次转写没有返回文字，请重新录音或选择音频文件。";
+      }
+      return this.text(message);
+    },
 
     openImage(message, part) {
       const done = this.parts(message, "image_task").filter((item) => item.url);

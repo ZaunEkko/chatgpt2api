@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"github.com/ZaunEkko/chatgpt2api/internal/upstream"
 )
 
 var ErrModelDenied = errors.New("未获授权使用这个模型或线路")
@@ -39,18 +41,23 @@ func imageAlias(model string) (name, plan, route string) {
 		return strings.TrimPrefix(name, "codex-"), plan, "codex"
 	}
 	if strings.HasPrefix(name, "gpt-image-") {
-		if plan != "" {
+		if plan != "" || upstream.IsNativeImageVariant(name) {
 			return name, plan, "codex"
 		}
 		return name, "", "web"
 	}
-	return model, "", ""
+	return publicTextID(model), "", ""
 }
 
 func CanonicalModel(model string) string {
 	name, _, _ := imageAlias(model)
 	return name
 }
+func ImageRoute(model string) string {
+	_, _, route := imageAlias(model)
+	return route
+}
+
 func IsImageModel(model string) bool {
 	name, _, route := imageAlias(model)
 	return route != "" && validModel(name)
@@ -61,7 +68,7 @@ func (id Identity) Permits(model string) bool {
 		return true
 	}
 	name, plan, route := imageAlias(model)
-	if !slices.Contains(id.AllowedModels, name) {
+	if !id.granted(name) {
 		return false
 	}
 	if plan != "" && !slices.Contains(id.Plans, plan) {
@@ -110,8 +117,12 @@ func (id Identity) ImageScope(model string) (routes, plans []string) {
 	return
 }
 
+func (id Identity) granted(name string) bool {
+	return slices.ContainsFunc(id.AllowedModels, func(grant string) bool { return publicTextID(grant) == name })
+}
+
 func (id Identity) allowsEntry(e ModelEntry) bool {
-	return id.Role == "admin" || (slices.Contains(id.Plans, e.Plan) && slices.Contains(id.AllowedModels, e.ID) && (e.Type != "image" || slices.Contains(id.Routes, e.Route)))
+	return id.Role == "admin" || (slices.Contains(id.Plans, e.Plan) && id.granted(e.ID) && (e.Type != "image" || slices.Contains(id.Routes, e.Route)))
 }
 
 func (s *CatalogService) Visible(ctx context.Context, id Identity, refresh bool) ([]string, error) {
@@ -129,7 +140,9 @@ func (s *CatalogService) Visible(ctx context.Context, id Identity, refresh bool)
 		}
 		if e.Type == "image" && e.Route == "codex" {
 			if e.ID == "gpt-image-2" {
-				result = append(result, "codex-"+e.ID, e.Plan+"-codex-"+e.ID)
+				result = append(result, "codex-"+e.ID)
+			} else if upstream.IsNativeImageVariant(e.ID) {
+				result = append(result, e.ID)
 			} else {
 				result = append(result, e.Plan+"-"+e.ID)
 			}
@@ -149,7 +162,7 @@ func (s *CatalogService) Preferred(id Identity, ids []string, image bool) string
 			continue
 		}
 		if !image {
-			if candidate == s.config.DefaultModel {
+			if candidate == publicTextID(s.config.DefaultModel) {
 				return candidate
 			}
 		} else {
@@ -175,12 +188,20 @@ func (s *CatalogService) Preferred(id Identity, ids []string, image bool) string
 }
 
 func (s *AIService) ResolveModel(ctx context.Context, id Identity, name string, image bool) (string, error) {
+	name = publicTextID(name)
 	automatic := name == "" || name == "auto"
 	if !automatic && (!validModel(CanonicalModel(name)) || !id.Permits(name) || slices.Contains(s.config.DisabledModels, CanonicalModel(name)) || image && !IsImageModel(name)) {
 		return "", ErrModelDenied
 	}
 	if automatic && id.Role == "admin" && !image && s.config.DefaultModel == "auto" {
 		return "auto", nil
+	}
+	// Resolve legacy plan-prefixed IDs without advertising duplicate models.
+	if _, plan, route := imageAlias(name); plan != "" && route == "codex" {
+		if _, err := s.catalog.imageAccounts(ctx, id, name); err != nil {
+			return "", err
+		}
+		return name, nil
 	}
 	ids, err := s.catalog.Visible(ctx, id, false)
 	if err != nil {

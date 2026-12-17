@@ -118,7 +118,11 @@ func (h *AuthHandler) delete(c *gin.Context) {
 }
 
 func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
-	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, AllowedModels: append([]string{}, item.AllowedModels...), Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
+	grants := append([]string{}, item.AllowedModels...)
+	for i, name := range grants {
+		grants[i] = service.CanonicalModel(name)
+	}
+	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, AllowedModels: grants, Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
 }
 
 func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
