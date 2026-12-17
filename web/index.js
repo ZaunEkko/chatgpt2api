@@ -1583,16 +1583,15 @@ const modelCatalog = () => ({
   catalog: [],
   catalogBusy: false,
   catalogNotice: "",
-  async refreshCatalog() {
+  async refreshCatalog(force = false) {
     if (this.catalogBusy) return;
     this.catalogBusy = true;
     this.catalogNotice = "";
     try {
-      const result = await api("/api/auth/model-catalog");
+      const result = await api(force ? "/api/auth/model-catalog?refresh=true" : "/api/auth/model-catalog");
       this.catalog = result.data;
       if (result.partial) this.catalogNotice = "部分账号的模型列表未能获取，请稍后刷新。";
     } catch (error) {
-      this.catalog = [];
       this.catalogNotice = error.message;
     } finally {
       this.catalogBusy = false;
@@ -1627,6 +1626,7 @@ Alpine.data("keys", () => ({
   },
 
   async init() {
+    void this.refreshCatalog();
     await this.load();
   },
 

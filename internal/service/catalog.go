@@ -204,8 +204,14 @@ func (s *CatalogService) Snapshot(ctx context.Context, refresh bool) ([]ModelEnt
 
 		s.mu.Lock()
 		same := signature == s.signature
-		if same && !refresh && (time.Now().Before(s.expiresAt) || s.refreshing != nil && time.Now().Before(s.expiresAt.Add(20*time.Second))) {
+		now := time.Now()
+		if same && !refresh && now.Before(s.expiresAt.Add(10*time.Minute)) {
 			entries, partial := s.entries, s.partial
+			if !now.Before(s.expiresAt) && s.refreshing == nil {
+				s.refreshing = make(chan struct{})
+				// The response can finish before the shared, time-bounded lookup.
+				go s.refresh(context.WithoutCancel(ctx), accounts, signature)
+			}
 			s.mu.Unlock()
 			return s.filtered(entries, partial)
 		}
@@ -221,21 +227,25 @@ func (s *CatalogService) Snapshot(ctx context.Context, refresh bool) ([]ModelEnt
 		}
 		s.refreshing = make(chan struct{})
 		s.mu.Unlock()
-		entries, partial := s.collect(ctx, accounts)
-		s.mu.Lock()
-		err = ctx.Err()
-		if err == nil {
-			s.entries, s.partial, s.signature = entries, partial, signature
-			s.expiresAt = time.Now().Add(30 * time.Second)
-		}
-		close(s.refreshing)
-		s.refreshing = nil
-		s.mu.Unlock()
-		if err != nil {
-			return nil, false, err
-		}
-		return s.filtered(entries, partial)
+		return s.refresh(ctx, accounts, signature)
 	}
+}
+
+func (s *CatalogService) refresh(ctx context.Context, accounts []repository.Account, signature [32]byte) ([]ModelEntry, bool, error) {
+	entries, partial := s.collect(ctx, accounts)
+	s.mu.Lock()
+	err := ctx.Err()
+	if err == nil {
+		s.entries, s.partial, s.signature = entries, partial, signature
+		s.expiresAt = time.Now().Add(30 * time.Second)
+	}
+	close(s.refreshing)
+	s.refreshing = nil
+	s.mu.Unlock()
+	if err != nil {
+		return nil, false, err
+	}
+	return s.filtered(entries, partial)
 }
 
 // The network round trip runs outside the cache lock. Readers may reuse

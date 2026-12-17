@@ -1119,7 +1119,7 @@
             <div class="row row-between">
               <label for="grant-filter" class="field-label" x-text="'可用模型 · ' + form.allowed_models.length"></label>
               <div class="row row-xs">
-                <button type="button" class="btn btn-xs btn-ghost" :disabled="catalogBusy" @click="refreshCatalog()">刷新</button>
+                <button type="button" class="btn btn-xs btn-ghost" :disabled="catalogBusy" @click="refreshCatalog(true)">刷新</button>
                 <button type="button" class="btn btn-xs btn-ghost" :disabled="catalogBusy || !matchingModels.length" @click="selectMatching()">全选当前</button>
                 <button type="button" class="btn btn-xs btn-ghost" @click="form.allowed_models=[]">清空</button>
               </div>
@@ -1131,7 +1131,7 @@
               <span x-text="unavailableGrants.length + ' 项已有授权当前不可用'"></span>
               <button type="button" class="btn btn-xs btn-ghost" @click="form.allowed_models = form.allowed_models.filter(id => availableGrants.includes(id))">移除这些授权</button>
             </div>
-            <div class="model-grants" x-show="!catalogBusy">
+            <div class="model-grants" x-show="catalog.length || !catalogBusy">
               <template x-for="id in matchingModels" :key="id">
                 <label class="check-row">
                   <input class="checkbox checkbox-xs" type="checkbox" x-model="form.allowed_models" :value="id">
@@ -1140,7 +1140,7 @@
               </template>
               <div class="empty" x-show="!matchingModels.length" x-text="modelQuery ? '没有匹配的模型' : '当前套餐和线路暂无可用模型'"></div>
             </div>
-            <span class="text-xs text-muted" x-show="catalogBusy">正在获取模型…</span>
+            <span class="text-xs text-muted" x-show="catalogBusy && !catalog.length">正在获取模型…</span>
             <span class="text-xs text-muted">仅允许调用勾选的模型。新增模型需单独授权。</span>
           </section>
           <div class="modal-action">
@@ -1489,7 +1489,7 @@
             <div x-show="tab === 'global'">
               <div class="row row-between catalog-actions">
                 <span class="text-xs text-muted" role="status" x-text="catalogBusy ? '正在获取模型…' : catalogNotice || (catalog.length ? '按当前号池和线路列出可用模型' : '号池暂无可用模型，请先添加或启用账号。')"></span>
-                <button class="btn btn-ghost btn-xs" type="button" :disabled="catalogBusy" @click="refreshCatalog()">刷新模型</button>
+                <button class="btn btn-ghost btn-xs" type="button" :disabled="catalogBusy" @click="refreshCatalog(true)">刷新模型</button>
               </div>
               <div class="setting-row">
                 <div class="setting-text"><div class="setting-name">网页默认生图模型</div><p class="setting-desc">未指定生图模型时，优先使用此项。</p></div>

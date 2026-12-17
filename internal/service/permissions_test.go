@@ -139,13 +139,23 @@ func TestImagePresetsAndAccountAliases(t *testing.T) {
 		}
 		return nil, nil
 	}
-	go func() { defer close(finished); catalog.Snapshot(ctx, true) }()
+	catalog.expiresAt = time.Now().Add(-time.Minute)
+	go func() { defer close(finished); catalog.Snapshot(ctx, false) }()
 	<-entered
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		close(done)
+		t.Fatal("first reader waited for upstream")
+	}
+	catalog.mu.Lock()
+	refreshDone := catalog.refreshing
+	catalog.mu.Unlock()
 	readCtx, cancel := context.WithTimeout(ctx, time.Second)
 	_, _, err = catalog.Snapshot(readCtx, false)
 	cancel()
 	close(done)
-	<-finished
+	<-refreshDone
 	if err != nil {
 		t.Fatal("cached reader blocked behind manual refresh", err)
 	}

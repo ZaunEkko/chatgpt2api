@@ -51,7 +51,8 @@ func (h *CatalogHandler) list(c *gin.Context) {
 
 func (h *CatalogHandler) RegisterAdmin(router *gin.RouterGroup) {
 	router.GET("/auth/model-catalog", func(c *gin.Context) {
-		entries, partial, err := h.service.Snapshot(c.Request.Context(), true)
+		refresh, _ := strconv.ParseBool(c.Query("refresh"))
+		entries, partial, err := h.service.Snapshot(c.Request.Context(), refresh)
 		if err != nil {
 			writeError(c, 502, err)
 			return

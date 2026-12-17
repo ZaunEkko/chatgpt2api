@@ -118,6 +118,7 @@ func run() int {
 
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
 	scheduler.Run(ctx)
+	go catalogService.Snapshot(ctx, false)
 	server := &http.Server{Addr: net.JoinHostPort(cfg.Bind, cfg.Port), Handler: engine, ReadHeaderTimeout: 10 * time.Second}
 	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
