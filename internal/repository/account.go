@@ -10,27 +10,28 @@ import (
 )
 
 type Account struct {
-	ID            int64   `gorm:"primaryKey"`
-	AccessToken   string  `gorm:"type:text;not null"`
-	RefreshToken  string  `gorm:"type:text;not null"`
-	IDToken       string  `gorm:"type:text;not null"`
-	Email         *string `gorm:"size:255;uniqueIndex"`
-	UserID        *string `gorm:"size:255"`
-	AccountID     string  `gorm:"size:255;not null"`
-	Type          string  `gorm:"size:32;not null;default:free"`
-	IsCodex       bool    `gorm:"not null;default:false"`
-	Status        string  `gorm:"size:32;not null;default:正常"`
-	Quota         int     `gorm:"not null;default:0"`
-	Proxy         string  `gorm:"type:text;not null"`
-	Remaining     int     `gorm:"not null;default:0"`
-	ResetAfter    *string `gorm:"size:64"`
-	Success       int     `gorm:"not null;default:0"`
-	Fail          int     `gorm:"not null;default:0"`
-	LastUsedAt    *string `gorm:"size:32"`
-	LastRefreshAt *string `gorm:"size:32"`
-	LastError     *string `gorm:"type:text"`
-	CreatedAt     string  `gorm:"size:32;not null"`
-	ImageInflight int     `gorm:"not null;default:0"`
+	ReasonRemaining *int
+	ID              int64   `gorm:"primaryKey"`
+	AccessToken     string  `gorm:"type:text;not null"`
+	RefreshToken    string  `gorm:"type:text;not null"`
+	IDToken         string  `gorm:"type:text;not null"`
+	Email           *string `gorm:"size:255;uniqueIndex"`
+	UserID          *string `gorm:"size:255"`
+	AccountID       string  `gorm:"size:255;not null"`
+	Type            string  `gorm:"size:32;not null;default:free"`
+	IsCodex         bool    `gorm:"not null;default:false"`
+	Status          string  `gorm:"size:32;not null;default:正常"`
+	Quota           int     `gorm:"not null;default:0"`
+	Proxy           string  `gorm:"type:text;not null"`
+	Remaining       int     `gorm:"not null;default:0"`
+	ResetAfter      *string `gorm:"size:64"`
+	Success         int     `gorm:"not null;default:0"`
+	Fail            int     `gorm:"not null;default:0"`
+	LastUsedAt      *string `gorm:"size:32"`
+	LastRefreshAt   *string `gorm:"size:32"`
+	LastError       *string `gorm:"type:text"`
+	CreatedAt       string  `gorm:"size:32;not null"`
+	ImageInflight   int     `gorm:"not null;default:0"`
 }
 
 func (Account) TableName() string { return "accounts" }

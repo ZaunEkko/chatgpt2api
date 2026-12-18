@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -25,10 +26,11 @@ import (
 type AIHandler struct {
 	service *service.AIService
 	logs    *service.LogService
+	history *service.ConversationService
 }
 
-func NewAIHandler(ai *service.AIService, logs *service.LogService) *AIHandler {
-	return &AIHandler{service: ai, logs: logs}
+func NewAIHandler(ai *service.AIService, logs *service.LogService, history *service.ConversationService) *AIHandler {
+	return &AIHandler{service: ai, logs: logs, history: history}
 }
 func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/images/generations", h.images)
@@ -36,6 +38,17 @@ func (h *AIHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/chat/completions", h.chat)
 	router.POST("/responses", h.responses)
 	router.POST("/messages", h.messages)
+}
+
+func RegisterStudio(api *gin.RouterGroup, catalog *CatalogHandler, ai *AIHandler, audio *AudioHandler) {
+	studio := api.Group("/studio")
+	studio.GET("/models", catalog.list)
+	studio.GET("/usage", func(c *gin.Context) {
+		data, err := ai.service.Budget(c.Request.Context(), identity(c))
+		writeResult(c, data, err)
+	})
+	studio.POST("/responses", ai.responses)
+	audio.RegisterRoutes(studio)
 }
 
 func (h *AIHandler) chat(c *gin.Context) {
@@ -86,7 +99,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 	if h.service.IsImageModel(model) || body["_authorized_image"] != nil {
 		id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
-		results, err := h.service.Images(c.Request.Context(), request, callLog)
+		results, err := h.generate(c, request, callLog)
 		if err != nil {
 			writeImageError(c, err)
 			return
@@ -111,6 +124,10 @@ func (h *AIHandler) chat(c *gin.Context) {
 		c.Writer.Flush()
 		return
 	}
+	if !reserveCall(c, callLog, false) {
+		return
+	}
+	defer callLog.Close()
 	cacheKey := h.service.ProtocolCacheKey("chat.completions/"+identity(c).ID, body, messages, stream)
 	if stream {
 		var cached []gin.H
@@ -253,11 +270,18 @@ func (h *AIHandler) responses(c *gin.Context) {
 	}
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	remember := func() {
+		if c.FullPath() == "/api/studio/responses" {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 3*time.Second)
+			defer cancel()
+			h.history.RememberChat(ctx, identity(c).ID, model)
+		}
+	}
 	if h.service.IsImageModel(model) || body["_authorized_image"] != nil {
 		id, created := service.NewID("resp_"), time.Now().Unix()
 		request := imageRequestFromMessages(messages, model, body, requestBaseURL(c))
 		request.ResponseFormat = "b64_json"
-		results, err := h.service.Images(c.Request.Context(), request, callLog)
+		results, err := h.generate(c, request, callLog)
 		if err != nil {
 			writeImageError(c, err)
 			return
@@ -281,11 +305,16 @@ func (h *AIHandler) responses(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
+	if !reserveCall(c, callLog, false) {
+		return
+	}
+	defer callLog.Close()
 	cacheKey := h.service.ProtocolCacheKey("responses/"+identity(c).ID, body, messages, stream)
 	if stream {
 		if !search {
 			var cached []gin.H
 			if h.service.CachedProtocol(cacheKey, true, &cached) {
+				remember()
 				startSSE(c)
 				for _, event := range cached {
 					writeSSE(c, event)
@@ -334,6 +363,9 @@ func (h *AIHandler) responses(c *gin.Context) {
 		if err != nil {
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})
 		} else {
+			if strings.TrimSpace(text.String()) != "" {
+				remember()
+			}
 			response := responseObject(id, model, created, text.String(), messages)
 			items := response["output"].([]any)
 			if search {
@@ -374,6 +406,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 	if !search {
 		var cached gin.H
 		if h.service.CachedProtocol(cacheKey, false, &cached) {
+			remember()
 			c.JSON(http.StatusOK, cached)
 			callLog.Save("命中缓存", "success", nil)
 			return
@@ -384,6 +417,9 @@ func (h *AIHandler) responses(c *gin.Context) {
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
+	}
+	if strings.TrimSpace(text) != "" {
+		remember()
 	}
 	response := responseObject(id, model, created, text, messages)
 	if search {
@@ -420,6 +456,10 @@ func (h *AIHandler) messages(c *gin.Context) {
 	id := service.NewID("msg_")
 	requestData, _ := json.Marshal(messages)
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Messages", string(requestData), time.Now())
+	if !reserveCall(c, callLog, false) {
+		return
+	}
+	defer callLog.Close()
 	if stream {
 		startSSE(c)
 		writeAnthropic(c, "message_start", gin.H{"type": "message_start", "message": gin.H{"id": id, "type": "message", "role": "assistant", "content": []any{}, "model": model, "stop_reason": nil, "usage": gin.H{"input_tokens": service.CountMessageTokens(messages, model), "output_tokens": 0}}})
@@ -494,14 +534,14 @@ func (h *AIHandler) images(c *gin.Context) {
 		summary = "图生图"
 	}
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
-	results, err := h.service.Images(c.Request.Context(), request, callLog)
+	results, err := h.generate(c, request, callLog)
 	if err != nil {
 		writeImageError(c, err)
 		return
 	}
 	data := make([]gin.H, 0, len(results))
 	for _, result := range results {
-		item := gin.H{"revised_prompt": result.RevisedPrompt}
+		item := gin.H{"revised_prompt": result.RevisedPrompt, "index": result.Index}
 		if request.ResponseFormat == "url" {
 			item["url"] = result.URL
 			item["asset_id"] = result.AssetID
@@ -511,6 +551,10 @@ func (h *AIHandler) images(c *gin.Context) {
 		data = append(data, item)
 	}
 	response := gin.H{"created": time.Now().Unix(), "data": data, "usage": service.ImageUsage(request, results)}
+	if len(results) < request.Count {
+		response["partial"] = true
+		response["failed_count"] = request.Count - len(results)
+	}
 	if request.Stream {
 		startSSE(c)
 		response["object"] = "image.generation.result"
@@ -1139,7 +1183,7 @@ func (h *AIHandler) authorizeBody(c *gin.Context, model string, body map[string]
 		tools = append(tools, choice)
 	}
 	requestedImage := imageGenerationRequested(tools) || imageModalityRequested(body["modalities"]) || body["tool_choice"] == "image_generation"
-	if model == "gpt-tts" || model == "gpt-transcribe" || (strings.HasSuffix(c.Request.URL.Path, "/messages") && (requestedImage || h.service.IsImageModel(model))) {
+	if strings.HasPrefix(c.FullPath(), "/v1/") && !id.MayCall("image") && (requestedImage || h.service.IsImageModel(model)) || model == "gpt-tts" || model == "gpt-transcribe" || (strings.HasSuffix(c.Request.URL.Path, "/messages") && (requestedImage || h.service.IsImageModel(model))) {
 		writeError(c, 403, service.ErrModelDenied)
 		return "", false
 	}
@@ -1187,4 +1231,23 @@ func (h *AIHandler) authorizeBody(c *gin.Context, model string, body map[string]
 	}
 	body["model"] = model
 	return model, true
+}
+
+func (h *AIHandler) generate(c *gin.Context, request service.ImageRequest, callLog *service.CallLog) ([]service.ImageResult, error) {
+	results, err := h.service.Images(c.Request.Context(), request, callLog)
+	if request.Count < 1 || request.Count > 10 || !strings.HasPrefix(c.FullPath(), "/v1/") || errors.Is(err, service.ErrModelDenied) {
+		return results, err
+	}
+	var limit *service.ImageError
+	if errors.As(err, &limit) && limit.Status == 429 {
+		return results, err
+	}
+	// Never ask a client to redo a paid generation if writing local history failed.
+	historyCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
+	defer cancel()
+	if historyErr := h.history.RecordAPIImages(historyCtx, identity(c).ID, request, results, err); historyErr != nil {
+		log.Printf("could not save API image history: %T", historyErr)
+		c.Header("X-Image-History", "unavailable")
+	}
+	return results, err
 }

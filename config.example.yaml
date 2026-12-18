@@ -81,10 +81,19 @@ image:
   min_free_mb: 500
   # 图片存储配置
   storage:
-    # 是否启用图片二次落地
+    # 关闭时新图片只保存到本机。
     enabled: false
-    # 保存模式：local 或 webdav
+    # local 仅本机；s3 / webdav 仅远程；s3_both / both 本机与对应远程双写
     mode: local
+    # S3 兼容存储，使用私有桶。Endpoint 仅填服务地址，不带桶名。
+    s3_endpoint: ""
+    s3_bucket: ""
+    s3_region: us-east-1
+    s3_prefix: chatgpt2api/images
+    s3_access_key: ""
+    s3_secret_key: ""
+    # 默认自动选择寻址方式；需要时可强制使用路径式访问
+    s3_path_style: false
     # WebDAV 服务地址
     webdav_url: ""
     # WebDAV 用户名

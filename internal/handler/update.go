@@ -13,6 +13,9 @@ func RegisterUpdates(admin *gin.RouterGroup, m *update.Manager, restart func()) 
 		result := gin.H{"current": m.Current, "latest": release.Version, "notes": release.Notes, "pending": m.Pending(), "available": m.Available(release), "newer": m.IsNewer(release.Version)}
 		if err != nil {
 			result["error"] = err.Error()
+			if until := update.RetryAt(err); !until.IsZero() {
+				result["retry_at"] = until.UnixMilli()
+			}
 		}
 		c.JSON(http.StatusOK, result)
 	})

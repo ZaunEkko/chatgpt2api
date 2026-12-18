@@ -61,7 +61,7 @@ func Open(databaseURL string) (*Repository, error) {
 		sqlDB.Close()
 		return nil, errors.New("数据库结构不兼容，请指定独立的数据库文件")
 	}
-	models := []any{&Account{}, &APIKey{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}}
+	models := []any{&Account{}, &APIKey{}, &ImageDay{}, &ModelPreference{}, &Conversation{}, &File{}, &Log{}, &Task{}, &TaskResult{}, &CPA{}, &Sub{}}
 	if db.Dialector.Name() == "sqlite" {
 		err = migrateSQLite(db, models)
 	} else {

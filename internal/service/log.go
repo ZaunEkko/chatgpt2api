@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"log"
 	"sync"
 	"time"
 
@@ -9,7 +10,10 @@ import (
 	"github.com/google/uuid"
 )
 
-type LogService struct{ repo *repository.Repository }
+type LogService struct {
+	repo   *repository.Repository
+	active sync.Map
+}
 type CallLog struct {
 	service  *LogService
 	identity Identity
@@ -19,6 +23,8 @@ type CallLog struct {
 	detail   map[string]any
 	events   []map[string]any
 	finished bool
+	day      string
+	audio    bool
 	mu       sync.Mutex
 }
 
@@ -50,6 +56,7 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 	item, err := s.Create(context.Background(), summary+"调用已接收", detail)
 	if err == nil {
 		call.id = item.ID
+		s.active.Store(call.id, call)
 	}
 	return call
 }
@@ -98,6 +105,12 @@ func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
 		return
 	}
 	l.finished = true
+	l.service.active.Delete(l.id)
+	if l.day != "" {
+		if err := l.service.repo.FinishCall(context.Background(), l.identity.ID, l.day, l.audio, status == "success"); err != nil {
+			log.Printf("settle daily quota: %T", err)
+		}
+	}
 	for key, value := range detail {
 		l.detail[key] = value
 	}
@@ -120,4 +133,40 @@ func (s *LogService) Delete(ctx context.Context, ids []string) (int64, error) {
 
 func (s *LogService) CleanupExpired(ctx context.Context, cutoff time.Time) error {
 	return s.repo.DeleteLogsBefore(ctx, cutoff)
+}
+
+func (l *CallLog) Reserve(ctx context.Context, audio bool) error {
+	if l.identity.Role == "admin" {
+		return nil
+	}
+	limit := l.identity.DailyChats
+	if audio {
+		limit = l.identity.DailyAudio
+	}
+	day := l.started.Format(time.DateOnly)
+	if err := l.service.repo.ReserveCall(ctx, l.identity.ID, day, audio, limit); err != nil {
+		return err
+	}
+	l.day, l.audio = day, audio
+	return nil
+}
+func (l *CallLog) Close() { l.Save("请求未完成", "failed", nil) }
+
+// Expose progress only. Never serialize the active call, its identity or prompts.
+func (s *LogService) Active() []map[string]any {
+	items := []map[string]any{}
+	s.active.Range(func(_, value any) bool {
+		l := value.(*CallLog)
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if !l.finished {
+			row := map[string]any{"id": l.id, "elapsed_ms": time.Since(l.started).Milliseconds()}
+			for _, k := range []string{"key_name", "model", "started_at", "endpoint", "stage"} {
+				row[k] = l.detail[k]
+			}
+			items = append(items, row)
+		}
+		return true
+	})
+	return items
 }

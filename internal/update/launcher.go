@@ -46,6 +46,10 @@ func (m *Manager) Supervise(ctx context.Context) error {
 		}
 		if !ready && next != active {
 			log.Printf("更新启动失败，恢复 %s: %v", active.Version, err)
+			// A failed candidate should not be offered for restart again.
+			if err := os.Remove(filepath.Join(m.Dir, "pending.json")); err != nil && !os.IsNotExist(err) {
+				log.Printf("移除失败的更新记录: %v", err)
+			}
 			next = active
 			continue
 		}

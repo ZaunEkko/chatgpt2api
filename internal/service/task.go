@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"log"
 	"strconv"
 	"time"
 
@@ -65,6 +66,16 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
 	}
+	request.ticket, err = s.ai.reserve(ctx, identity, request.Count)
+	if err != nil {
+		return repository.Task{}, err
+	}
+	queued := false
+	defer func() {
+		if !queued {
+			s.ai.settle(request.ticket, 0)
+		}
+	}()
 	taskTitle := title(request.Prompt)
 	if historyID != nil {
 		if history, err := s.repo.Task(ctx, identity.ID, *historyID); err == nil {
@@ -73,18 +84,9 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	}
 	now := time.Now().UTC()
 	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
-	item, err = s.repo.SaveTask(ctx, item)
-	if err != nil {
-		return item, err
-	}
-	if item.HistoryID == nil {
-		item.HistoryID = &item.ID
-	}
-	if item.TurnID == nil {
-		item.TurnID = &item.ID
-	}
-	item, err = s.repo.SaveTask(ctx, item)
+	item, err = s.repo.EnqueueTask(ctx, item)
 	if err == nil {
+		queued = true
 		go s.runImage(identity, item, request)
 	}
 	return item, err
@@ -94,7 +96,12 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 	ctx := context.Background()
 	now := time.Now().UTC()
 	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &now, now
-	s.repo.SaveTask(ctx, task)
+	if _, err := s.repo.SaveTask(ctx, task); err != nil {
+		s.ai.settle(request.ticket, 0)
+		log.Printf("start image task %d: %T", task.ID, err)
+		s.failTask(ctx, task, "任务未能启动，请稍后重试")
+		return
+	}
 	started := time.Now()
 	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
 	var results []ImageResult
@@ -110,6 +117,7 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 	if err == nil {
 		results, err = s.ai.Images(ctx, request, callLog)
 	} else {
+		s.ai.settle(request.ticket, 0)
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 	}
 	ended := time.Now().UTC()
@@ -121,18 +129,56 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 			task.ConversationID = imageErr.ConversationID
 			task.AccountEmail = imageErr.AccountEmail
 		}
-		task.Status, task.Error, task.Progress = "error", err.Error(), ""
-		s.repo.SaveTask(ctx, task)
+		s.failTask(ctx, task, err.Error())
 		return
 	}
+	s.finishImage(ctx, task, request, results)
+}
+
+func (s *TaskService) finishImage(ctx context.Context, task repository.Task, request ImageRequest, results []ImageResult) {
 	output := make([]repository.TaskResult, 0, len(results))
-	for index, result := range results {
-		output = append(output, repository.TaskResult{TaskID: task.ID, Position: index, Type: "image", Name: "image-" + strconv.Itoa(index+1) + ".png", URL: "/assets/" + result.AssetID, RevisedPrompt: result.RevisedPrompt, ContentType: "image/png"})
+	for _, result := range results {
+		output = append(output, repository.TaskResult{TaskID: task.ID, Position: result.Index, Type: "image", Name: "image-" + strconv.Itoa(result.Index+1) + ".png", URL: "/assets/" + result.AssetID, RevisedPrompt: result.RevisedPrompt, ContentType: "image/png"})
 	}
-	s.repo.ReplaceTaskResults(ctx, task.ID, output)
 	task.InputTokens, task.OutputTokens, task.TotalTokens = imageTaskUsage(request, results)
 	task.Status, task.Progress = "success", ""
-	s.repo.SaveTask(ctx, task)
+	if len(results) < request.Count {
+		task.Status = "partial"
+		task.Error = "部分图片生成失败"
+	}
+	// Retry only the database transaction, never the paid generation.
+	if err := persistTask(func() error { return s.repo.CompleteTask(ctx, task, output) }); err != nil {
+		log.Printf("save image results for task %d: %T", task.ID, err)
+		s.failTask(ctx, task, "图片结果未能写入记录，请先联系管理员核对图库，避免重复生成")
+		return
+	}
+	s.repo.RememberModel(ctx, task.OwnerID, "image", task.Model)
+}
+
+func (s *TaskService) failTask(ctx context.Context, task repository.Task, message string) {
+	now := time.Now().UTC()
+	task.Status, task.Error, task.Progress = "error", message, ""
+	task.UpdatedAt, task.EndedAt = now, &now
+	if err := persistTask(func() error {
+		_, err := s.repo.SaveTask(ctx, task)
+		return err
+	}); err != nil {
+		log.Printf("save failed image task %d: %T", task.ID, err)
+	}
+}
+
+func persistTask(write func() error) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
+		}
+		err = write()
+		if err == nil || errors.Is(err, repository.ErrNotFound) {
+			break
+		}
+	}
+	return err
 }
 
 func (s *TaskService) CleanupExpired(ctx context.Context) error {

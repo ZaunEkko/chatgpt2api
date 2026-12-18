@@ -48,6 +48,18 @@ func TestModelVisibilityFollowsAccountAndKey(t *testing.T) {
 		}
 	}
 	check("a", "gpt-image-2")
+	cfg.ImageModelName = variant
+	cfg.DefaultModel = "b"
+	if catalog.Preferred(id, []string{"a", "gpt-image-2"}, true) != "gpt-image-2" || catalog.Preferred(id, []string{"a", "gpt-image-2"}, false) != "a" {
+		t.Fatal("defaults escaped user scope")
+	}
+	if catalog.Preferred(id, []string{"gpt-image-2", variant}, true) != variant {
+		t.Fatal("ignored global image setting")
+	}
+	rows, partial, err := catalog.ProbeText(ctx, []string{"free"})
+	if err != nil || partial || len(rows) != 1 || rows[0].ID != "a" {
+		t.Fatalf("probe: %+v, %v", rows, err)
+	}
 	if id.Permits("plus-codex-gpt-image-2") || id.Permits("codex-gpt-image-2") {
 		t.Fatal("escaped plan or route")
 	}

@@ -20,6 +20,9 @@ type File struct {
 	ContentType string `gorm:"size:128;not null"`
 	Storage     string `gorm:"size:16;not null"`
 	Local       bool   `gorm:"not null"`
+	S3Key       string `gorm:"column:s3_key;type:text"`
+	S3Bucket    string `gorm:"column:s3_bucket;type:text"`
+	S3Endpoint  string `gorm:"column:s3_endpoint;type:text"`
 	WebDAV      bool   `gorm:"not null"`
 	RemoteURL   string `gorm:"type:text;not null"`
 	Width       *int

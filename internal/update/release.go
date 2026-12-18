@@ -85,6 +85,15 @@ func (m *Manager) fetch(ctx context.Context, path, accept string) (*http.Respons
 
 type rateLimit struct{ until time.Time }
 
+// RetryAt reports the same deadline that Latest enforces for manual checks.
+func RetryAt(err error) time.Time {
+	var limited *rateLimit
+	if errors.As(err, &limited) {
+		return limited.until
+	}
+	return time.Time{}
+}
+
 func (e *rateLimit) Error() string {
 	return "检查更新过于频繁，请稍后重试"
 }
@@ -102,10 +111,9 @@ func (m *Manager) Latest(ctx context.Context, force bool) (Release, error) {
 	if ctx.Err() == nil {
 		m.cached, m.cachedErr = release, err
 		m.expires = now.Add(15 * time.Minute)
-		var limited *rateLimit
-		if errors.As(err, &limited) {
-			m.retryAt = limited.until
-			m.expires = limited.until
+		if until := RetryAt(err); !until.IsZero() {
+			m.retryAt = until
+			m.expires = until
 		} else if err != nil {
 			m.expires = now.Add(time.Minute)
 		}

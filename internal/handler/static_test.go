@@ -14,8 +14,8 @@ func TestUpgradeChangesAssetURL(t *testing.T) {
 	for _, js := range []string{"old", "new"} {
 		app := gin.New()
 		app.NoRoute(Static(fstest.MapFS{
-			"index.html": {Data: []byte(`<script src="/index.js"></script>`)},
-			"index.js":   {Data: []byte(js)}, "index.css": {}, "brand.png": {},
+			"index.html":                 {Data: []byte(`<script src="/static/index-` + js + `.js"></script>`)},
+			"static/index-" + js + ".js": {Data: []byte(js)},
 		}))
 		get := func(path string) *httptest.ResponseRecorder {
 			w := httptest.NewRecorder()
@@ -26,6 +26,9 @@ func TestUpgradeChangesAssetURL(t *testing.T) {
 		url := strings.Split(page.Body.String(), `"`)[1]
 		if page.Header().Get("Cache-Control") != "no-store" || previous == url || !strings.HasPrefix(url, "/static/") || get(url).Body.String() != js {
 			t.Fatal(js, url)
+		}
+		if get(url).Header().Get("Cache-Control") != "public, max-age=31536000, immutable" || get("/assets/abc").Code != 404 || get("/api/nope").Code != 404 {
+			t.Fatal("unsafe fallback")
 		}
 		if previous != "" && get(previous).Code != 404 {
 			t.Fatal("served new script under old hash")

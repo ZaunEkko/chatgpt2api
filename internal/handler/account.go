@@ -131,7 +131,7 @@ func accountFromRequest(r AccountRequest) repository.Account {
 }
 
 func toAccountResponse(item repository.Account) AccountResponse {
-	return AccountResponse{AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
+	return AccountResponse{ReasonRemaining: item.ReasonRemaining, AccountRequest: AccountRequest{AccessToken: item.AccessToken, RefreshToken: item.RefreshToken, IDToken: item.IDToken, Email: item.Email, UserID: item.UserID, AccountID: item.AccountID, Type: item.Type, IsCodex: item.IsCodex, Status: item.Status, Quota: item.Quota, Proxy: item.Proxy, Remaining: item.Remaining, ResetAfter: item.ResetAfter, Success: item.Success, Fail: item.Fail, LastUsedAt: item.LastUsedAt, LastRefreshAt: item.LastRefreshAt, LastError: item.LastError, CreatedAt: item.CreatedAt}, ImageInflight: item.ImageInflight}
 }
 
 func intQuery(value string, fallback int) int {
@@ -170,6 +170,7 @@ type AccountRequest struct {
 
 // AccountResponse is the account representation returned by the API.
 type AccountResponse struct {
+	ReasonRemaining *int `json:"reason_remaining"`
 	AccountRequest
 	ImageInflight int `json:"image_inflight"`
 }

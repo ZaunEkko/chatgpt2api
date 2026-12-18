@@ -95,7 +95,7 @@ func assetViewer(c *gin.Context, auth *service.AuthService) (service.Identity, e
 		if err != nil {
 			return service.Identity{}, err
 		}
-		authorization = "Bearer " + value
+		return auth.SessionIdentity(c.Request.Context(), value)
 	}
 	return auth.Authenticate(c.Request.Context(), authorization, false)
 }

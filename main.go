@@ -23,7 +23,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-//go:embed web/index.html web/index.js web/index.css web/brand.png VERSION CHANGELOG.md config.example.yaml
+//go:embed web/dist VERSION CHANGELOG.md config.example.yaml
 var bundle embed.FS
 
 func main() {
@@ -90,8 +90,8 @@ func run() int {
 
 	taskHandler := handler.NewTaskHandler(taskService)
 	identity := handler.Identity(authService)
-	api := engine.Group("/api", identity)
-	imageHandler.RegisterAssets(engine, api, authService)
+	api := engine.Group("/api", identity, handler.Studio(authService))
+	imageHandler.RegisterAssets(engine, engine.Group("/api", identity, handler.PublicAPI), authService)
 	handler.NewConversationHandler(conversationService).RegisterRoutes(api)
 	taskHandler.RegisterRoutes(api)
 	admin := engine.Group("/api", identity, handler.Admin)
@@ -105,16 +105,26 @@ func run() int {
 	imageHandler.RegisterRoutes(admin)
 	handler.NewLogHandler(logService).RegisterRoutes(admin)
 	handler.NewOverviewHandler(service.NewOverviewService(repo)).RegisterRoutes(admin)
-	v1 := engine.Group("/v1", identity)
+	v1 := engine.Group("/v1", identity, handler.PublicAPI)
 	catalogHandler := handler.NewCatalogHandler(catalogService, cfg)
 	catalogHandler.RegisterRoutes(v1)
 	catalogHandler.RegisterAdmin(admin)
-	handler.NewAIHandler(aiService, logService).RegisterRoutes(v1)
-	handler.NewAudioHandler(audioService, logService).RegisterRoutes(v1)
-	web, _ := fs.Sub(bundle, "web")
+	aiHandler := handler.NewAIHandler(aiService, logService, conversationService)
+	audioHandler := handler.NewAudioHandler(audioService, logService)
+	aiHandler.RegisterRoutes(v1)
+	audioHandler.RegisterRoutes(v1)
+	handler.RegisterStudio(api, catalogHandler, aiHandler, audioHandler)
+	web, _ := fs.Sub(bundle, "web/dist")
 	engine.NoRoute(handler.Static(web))
-	repo.FailRunningTasks(context.Background(), time.Now().UTC())
-	repo.ResetAccountImageInflight(context.Background())
+	if err := repo.FailRunningTasks(ctx, time.Now().UTC()); err != nil {
+		log.Fatal(err)
+	}
+	if err := repo.ResetAccountImageInflight(ctx); err != nil {
+		log.Fatal(err)
+	}
+	if err := repo.ResetImageReservations(ctx); err != nil {
+		log.Fatal(err)
+	}
 
 	scheduler := service.NewScheduler(accountService, imageService, taskService, logService, cfg)
 	scheduler.Run(ctx)

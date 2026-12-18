@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,12 +18,19 @@ import (
 var ErrUnauthorized = errors.New("密钥无效或已失效，请重新登录")
 
 type Identity struct {
+	External      []string
+	DailyAudio    int
+	DailyChats    int
+	DailyImages   int
+	MaxParallel   int
 	ID            string
 	Name          string
 	Role          string
 	Plans         []string
 	Routes        []string
 	AllowedModels []string
+	keyHash       string
+	epoch         int64
 }
 
 type AuthService struct {
@@ -40,7 +48,7 @@ func HashKey(key string) string {
 }
 
 func KeyIdentity(item repository.APIKey) Identity {
-	return Identity{ID: item.ID, Name: item.Name, Role: item.Role, Plans: strings.Split(item.Plan, ","), Routes: strings.Split(item.Route, ","), AllowedModels: item.AllowedModels}
+	return Identity{External: ExternalScopes(item), DailyAudio: item.DailyAudio, DailyChats: item.DailyChats, DailyImages: item.DailyImages, MaxParallel: item.MaxParallel, ID: item.ID, Name: item.Name, Role: item.Role, Plans: strings.Split(item.Plan, ","), Routes: strings.Split(item.Route, ","), AllowedModels: item.AllowedModels, keyHash: item.Key, epoch: item.LinkEpoch}
 }
 
 func (s *AuthService) Authenticate(ctx context.Context, authorization string, touch bool) (Identity, error) {
@@ -70,7 +78,7 @@ func (s *AuthService) List(ctx context.Context) ([]repository.APIKey, error) {
 	return s.repo.APIKeys(ctx, "user")
 }
 
-func (s *AuthService) Create(ctx context.Context, name string, key string, plan []string, route []string, models []string) (repository.APIKey, error) {
+func (s *AuthService) Create(ctx context.Context, name string, key string, plan []string, route []string, models []string, limits KeyLimits) (repository.APIKey, error) {
 	if key == "" {
 		return repository.APIKey{}, errors.New("请输入新的专用密钥")
 	}
@@ -89,10 +97,11 @@ func (s *AuthService) Create(ctx context.Context, name string, key string, plan 
 		return repository.APIKey{}, err
 	}
 	item := repository.APIKey{ID: strings.ReplaceAll(uuid.NewString(), "-", ""), Name: name, Role: "user", Key: HashKey(key), AllowedModels: models, Plan: strings.Join(plan, ","), Route: strings.Join(route, ","), Enabled: true, CreatedAt: time.Now().UTC()}
+	setLimits(&item, limits)
 	return item, s.repo.SaveAPIKey(ctx, item)
 }
 
-func (s *AuthService) Update(ctx context.Context, id string, name *string, enabled *bool, key *string, plan []string, route []string, models []string) (repository.APIKey, error) {
+func (s *AuthService) Update(ctx context.Context, id string, name *string, enabled *bool, key *string, plan []string, route []string, models []string, limits KeyLimits) (repository.APIKey, error) {
 	item, err := s.repo.APIKeyByID(ctx, id)
 	if err != nil {
 		return repository.APIKey{}, err
@@ -135,8 +144,44 @@ func (s *AuthService) Update(ctx context.Context, id string, name *string, enabl
 	if models != nil {
 		item.AllowedModels = models
 	}
+	setLimits(&item, limits)
 	err = s.repo.SaveAPIKey(ctx, item)
 	return item, err
+}
+
+type KeyLimits struct {
+	External    []string `json:"external" binding:"omitempty,dive,oneof=chat image audio"`
+	DailyAudio  *int     `json:"daily_audio" binding:"omitempty,min=0,max=1000000"`
+	DailyChats  *int     `json:"daily_chats" binding:"omitempty,min=0,max=1000000"`
+	DailyImages *int     `json:"daily_images" binding:"omitempty,min=0,max=1000000"`
+	MaxParallel *int     `json:"max_parallel" binding:"omitempty,min=0,max=1000"`
+}
+
+func ExternalScopes(item repository.APIKey) []string {
+	if item.External == nil {
+		return []string{"image", "audio"}
+	}
+	return item.External
+}
+func (id Identity) MayCall(scope string) bool {
+	return id.Role == "admin" || slices.Contains(id.External, scope)
+}
+func setLimits(item *repository.APIKey, limits KeyLimits) {
+	if limits.DailyImages != nil {
+		item.DailyImages = *limits.DailyImages
+	}
+	if limits.DailyAudio != nil {
+		item.DailyAudio = *limits.DailyAudio
+	}
+	if limits.DailyChats != nil {
+		item.DailyChats = *limits.DailyChats
+	}
+	if limits.MaxParallel != nil {
+		item.MaxParallel = *limits.MaxParallel
+	}
+	if limits.External != nil {
+		item.External = limits.External
+	}
 }
 
 func (s *AuthService) Delete(ctx context.Context, id string) error {

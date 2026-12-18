@@ -94,24 +94,57 @@ func (r *Repository) SaveTask(ctx context.Context, item Task) (Task, error) {
 		return item, nil
 	}
 	values := map[string]any{"title": item.Title, "history_id": item.HistoryID, "turn_id": item.TurnID, "type": item.Type, "status": item.Status, "prompt": item.Prompt, "prompt_deleted": item.PromptDeleted, "results_deleted": item.ResultsDeleted, "model": item.Model, "size": item.Size, "quality": item.Quality, "output_count": item.OutputCount, "conversation_id": item.ConversationID, "base_url": item.BaseURL, "error": item.Error, "progress": item.Progress, "account_email": item.AccountEmail, "duration_ms": item.DurationMS, "input_tokens": item.InputTokens, "output_tokens": item.OutputTokens, "total_tokens": item.TotalTokens, "updated_at": item.UpdatedAt, "started_at": item.StartedAt, "ended_at": item.EndedAt}
-	if err := r.db.WithContext(ctx).Model(&Task{}).Where("id = ?", item.ID).Updates(values).Error; err != nil {
+	result := r.db.WithContext(ctx).Model(&Task{}).Where("id = ? AND owner_id = ?", item.ID, item.OwnerID).Updates(values)
+	if result.Error != nil {
+		return Task{}, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return Task{}, ErrNotFound
+	}
+	return item, nil
+}
+
+// A queue entry is visible only once both identifiers have been assigned.
+func (r *Repository) EnqueueTask(ctx context.Context, item Task) (Task, error) {
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Omit("Results").Create(&item).Error; err != nil {
+			return err
+		}
+		if item.HistoryID != nil && item.TurnID != nil {
+			return nil
+		}
+		if item.HistoryID == nil {
+			item.HistoryID = &item.ID
+		}
+		if item.TurnID == nil {
+			item.TurnID = &item.ID
+		}
+		return tx.Model(&item).Select("HistoryID", "TurnID").Updates(&item).Error
+	})
+	if err != nil {
 		return Task{}, err
 	}
 	return item, nil
 }
 
-func (r *Repository) ReplaceTaskResults(ctx context.Context, taskID int64, items []TaskResult) error {
+// Never expose a completed task without its ordered results, even if writing
+// the last row of a batch fails.
+func (r *Repository) CompleteTask(ctx context.Context, task Task, items []TaskResult) error {
+	if task.ID == 0 || len(items) == 0 || len(items) > task.OutputCount {
+		return errors.New("图片任务结果数量不正确")
+	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("task_id = ?", taskID).Delete(&TaskResult{}).Error; err != nil {
+		if _, err := (&Repository{db: tx}).SaveTask(ctx, task); err != nil {
 			return err
 		}
-		for _, item := range items {
-			item.TaskID = taskID
-			if err := tx.Create(&item).Error; err != nil {
-				return err
-			}
+		if err := tx.Where("task_id = ?", task.ID).Delete(&TaskResult{}).Error; err != nil {
+			return err
 		}
-		return nil
+		batch := append([]TaskResult(nil), items...)
+		for i := range batch {
+			batch[i].TaskID = task.ID
+		}
+		return tx.Create(&batch).Error
 	})
 }
 
@@ -121,11 +154,11 @@ func (r *Repository) FailRunningTasks(ctx context.Context, now time.Time) error 
 
 func (r *Repository) DeleteFinishedTasksBefore(ctx context.Context, cutoff time.Time) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		ids := tx.Model(&Task{}).Select("id").Where("status IN ? AND updated_at < ?", []string{"success", "error"}, cutoff)
+		ids := tx.Model(&Task{}).Select("id").Where("status IN ? AND updated_at < ?", []string{"success", "partial", "error"}, cutoff)
 		if err := tx.Where("task_id IN (?)", ids).Delete(&TaskResult{}).Error; err != nil {
 			return err
 		}
-		return tx.Where("status IN ? AND updated_at < ?", []string{"success", "error"}, cutoff).Delete(&Task{}).Error
+		return tx.Where("status IN ? AND updated_at < ?", []string{"success", "partial", "error"}, cutoff).Delete(&Task{}).Error
 	})
 }
 

@@ -74,6 +74,11 @@ func writeTask(c *gin.Context, item repository.Task, err error) {
 		writeError(c, 403, err)
 		return
 	}
+	var limit *service.ImageError
+	if errors.As(err, &limit) && limit.Status == 429 {
+		writeImageError(c, err)
+		return
+	}
 	if errors.Is(err, service.ErrTooManyTasks) {
 		writeError(c, http.StatusTooManyRequests, err)
 		return

@@ -72,7 +72,7 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 	current := h.config.Public()
 	var entries []service.ModelEntry
 	for key, expected := range map[string][2]string{
-		"image_model_name":            {"image", "web"},
+		"image_model_name":            {"image", ""},
 		"default_upstream_model_name": {"", "web"},
 		"image_codex_model":           {"controller", "codex"},
 		"image_codex_image_model":     {"image", "codex"},
@@ -98,6 +98,9 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 			}
 		}
 		if !slices.ContainsFunc(entries, func(e service.ModelEntry) bool {
+			if key == "image_model_name" {
+				return e.Type == "image" && e.ID == service.CanonicalModel(value) && e.Route == service.ImageRoute(value) && service.PublicImageID(e) == value
+			}
 			return e.ID == value && e.Type == expected[0] && e.Route == expected[1]
 		}) {
 			writeError(c, 400, errors.New("所选模型当前不可用，请刷新模型列表"))
@@ -105,7 +108,7 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 		}
 	}
 	result, err := h.config.Update(body)
-	if err == config.ErrRetention {
+	if err == config.ErrRetention || errors.Is(err, config.ErrStorage) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}

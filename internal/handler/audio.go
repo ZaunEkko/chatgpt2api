@@ -52,6 +52,10 @@ func (h *AudioHandler) speech(c *gin.Context) {
 		return
 	}
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, body.Model, "语音合成", body.Input, time.Now())
+	if !reserveCall(c, callLog, true) {
+		return
+	}
+	defer callLog.Close()
 	data, contentType, err := h.service.Speech(c.Request.Context(), service.SpeechRequest{Input: body.Input, Voice: body.Voice, Model: body.Model, Format: body.ResponseFormat}, callLog)
 	if err != nil {
 		callLog.Save("语音合成失败", "failed", map[string]any{"error": err.Error()})
@@ -91,6 +95,10 @@ func (h *AudioHandler) transcriptions(c *gin.Context) {
 		contentType = "application/octet-stream"
 	}
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, c.DefaultPostForm("model", "gpt-transcribe"), "语音转写", header.Filename, time.Now())
+	if !reserveCall(c, callLog, true) {
+		return
+	}
+	defer callLog.Close()
 	text, err := h.service.Transcribe(c.Request.Context(), data, header.Filename, contentType, callLog)
 	if err != nil {
 		callLog.Save("语音转写失败", "failed", map[string]any{"error": err.Error()})

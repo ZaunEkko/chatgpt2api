@@ -110,6 +110,8 @@ func TestReleaseChecksReuseResultsAndRespectLimit(t *testing.T) {
 	for range 2 {
 		if _, err := m.Latest(t.Context(), true); err == nil {
 			t.Fatal("expected rate limit")
+		} else if until := RetryAt(err); until.IsZero() || !until.Equal(m.retryAt) {
+			t.Fatal("reported retry deadline differs from the limit")
 		}
 	}
 	if calls != 2 {

@@ -1,11 +1,11 @@
 package handler
 
 import (
-	"time"
 	"github.com/ZaunEkko/chatgpt2api/internal/repository"
 	"github.com/ZaunEkko/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"net/http"
+	"time"
 )
 
 type LogHandler struct{ service *service.LogService }
@@ -13,6 +13,10 @@ type LogHandler struct{ service *service.LogService }
 func NewLogHandler(service *service.LogService) *LogHandler { return &LogHandler{service: service} }
 func (h *LogHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/logs", h.list)
+	router.GET("/monitor", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(200, gin.H{"items": h.service.Active()})
+	})
 	router.POST("/logs/delete", h.deleteMany)
 }
 func (h *LogHandler) list(c *gin.Context) {

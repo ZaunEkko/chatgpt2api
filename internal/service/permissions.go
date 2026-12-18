@@ -63,6 +63,26 @@ func IsImageModel(model string) bool {
 	return route != "" && validModel(name)
 }
 
+// APIModelScope classifies a model consistently for external grants and listings.
+func APIModelScope(model string) string {
+	switch {
+	case IsImageModel(model):
+		return "image"
+	case model == "gpt-tts" || model == "gpt-transcribe":
+		return "audio"
+	case model != "auto" && validModel(model):
+		return "chat"
+	default:
+		return ""
+	}
+}
+
+func (id Identity) HasChatGrant() bool {
+	return slices.ContainsFunc(id.AllowedModels, func(model string) bool {
+		return APIModelScope(model) == "chat"
+	})
+}
+
 func (id Identity) Permits(model string) bool {
 	if id.Role == "admin" {
 		return true
@@ -138,20 +158,21 @@ func (s *CatalogService) Visible(ctx context.Context, id Identity, refresh bool)
 		if !id.allowsEntry(e) || e.Type == "controller" {
 			continue
 		}
-		if e.Type == "image" && e.Route == "codex" {
-			if e.ID == "gpt-image-2" {
-				result = append(result, "codex-"+e.ID)
-			} else if upstream.IsNativeImageVariant(e.ID) {
-				result = append(result, e.ID)
-			} else {
-				result = append(result, e.Plan+"-"+e.ID)
-			}
-		} else {
-			result = append(result, e.ID)
-		}
+		result = append(result, PublicImageID(e))
 	}
 	slices.Sort(result)
 	return slices.Compact(result), nil
+}
+
+// PublicImageID disambiguates shared IDs without changing non-image entries.
+func PublicImageID(e ModelEntry) string {
+	if e.Type != "image" || e.Route != "codex" || upstream.IsNativeImageVariant(e.ID) {
+		return e.ID
+	}
+	if e.ID == "gpt-image-2" {
+		return "codex-" + e.ID
+	}
+	return e.Plan + "-" + e.ID
 }
 
 // Preferred returns a public ID, never a model outside the key's catalog.
@@ -170,7 +191,7 @@ func (s *CatalogService) Preferred(id Identity, ids []string, image bool) string
 			if route == "codex" && name == s.config.Image.CodexImageModel && preferredCodex == "" {
 				preferredCodex = candidate
 			}
-			if route == "web" && name == s.config.ImageModelName {
+			if candidate == s.config.ImageModelName {
 				return candidate
 			}
 		}

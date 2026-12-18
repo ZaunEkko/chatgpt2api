@@ -123,36 +123,27 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
 	conversationID, current, messageID := "", "", ""
-	eventCounts := map[string]int{}
-	channels := map[string]bool{}
-	upstreamError := ""
+	handedOff, failed := false, false
 	started, createdSent := false, false
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
-		value := strings.TrimPrefix(line, "data: ")
+		value := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if value == "[DONE]" {
 			break
 		}
 		var event map[string]any
 		if json.Unmarshal([]byte(value), &event) != nil {
-			eventCounts["invalid_json"]++
 			continue
 		}
 		eventType, _ := event["type"].(string)
-		if eventType == "" {
-			eventType = "event"
-			if event["v"] != nil {
-				eventType = "delta"
-			}
+		if eventType == "stream_handoff" {
+			handedOff = true
 		}
-		eventCounts[eventType]++
-		if value := event["error"]; value != nil {
-			upstreamError = fmt.Sprint(value)
-		} else if value := event["error_code"]; value != nil {
-			upstreamError = fmt.Sprint(value)
+		if event["error"] != nil || event["error_code"] != nil || eventType == "error" {
+			failed = true
 		}
 		if id, ok := event["conversation_id"].(string); ok {
 			conversationID = id
@@ -173,7 +164,6 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		text := current
 		message := assistantMessage(event)
 		if message != nil {
-			channels[fmt.Sprint(message["channel"])] = true
 			id, _ := message["id"].(string)
 			status, _ := message["status"].(string)
 			if !started && (message["end_turn"] == true || strings.HasPrefix(status, "finished")) {
@@ -212,7 +202,10 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		return conversationID, messageID, err
 	}
 	if current == "" && requireText {
-		return conversationID, messageID, fmt.Errorf("ChatGPT SSE completed without assistant text: conversation_id=%s, events=%v, assistant_channels=%v, upstream_error=%s", defaultConversationID(conversationID), eventCounts, channels, defaultUpstreamError(upstreamError))
+		if !failed && conversationID != "" && (handedOff || messageID != "") {
+			return conversationID, messageID, errStreamHandoff
+		}
+		return conversationID, messageID, errors.New("没有收到模型回复，请重试或切换模型。")
 	}
 	return conversationID, messageID, nil
 }
@@ -226,20 +219,6 @@ func imageMetadata(data []byte) (int, int, string, error) {
 		format = "jpeg"
 	}
 	return metadata.Width, metadata.Height, "image/" + format, nil
-}
-
-func defaultConversationID(value string) string {
-	if value == "" {
-		return "unknown"
-	}
-	return value
-}
-
-func defaultUpstreamError(value string) string {
-	if value == "" {
-		return "none"
-	}
-	return value
 }
 
 func assistantMessage(event map[string]any) map[string]any {

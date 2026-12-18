@@ -39,8 +39,7 @@ func (h *AuthHandler) login(c *gin.Context) {
 		writeError(c, http.StatusUnauthorized, service.ErrUnauthorized)
 		return
 	}
-	_, key, _ := strings.Cut(c.GetHeader("Authorization"), " ")
-	setAssetCookie(c, key, 86400)
+	setAssetCookie(c, h.service.WebSession(identity, time.Now().Add(24*time.Hour).Unix()), 86400)
 	c.JSON(http.StatusOK, gin.H{"ok": true, "version": h.version, "role": identity.Role, "subject_id": identity.ID, "name": identity.Name})
 }
 
@@ -71,7 +70,7 @@ func (h *AuthHandler) create(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	item, err := h.service.Create(c.Request.Context(), body.Name, body.Key, body.Plan, body.Route, models)
+	item, err := h.service.Create(c.Request.Context(), body.Name, body.Key, body.Plan, body.Route, models, body.KeyLimits)
 	if err != nil {
 		writeError(c, http.StatusBadRequest, err)
 		return
@@ -82,7 +81,7 @@ func (h *AuthHandler) create(c *gin.Context) {
 
 func (h *AuthHandler) update(c *gin.Context) {
 	var body UpdateAPIKeyRequest
-	if err := c.ShouldBindJSON(&body); err != nil || body.Name == nil && body.Enabled == nil && body.Key == nil && len(body.Plan) == 0 && len(body.Route) == 0 && body.AllowedModels == nil {
+	if err := c.ShouldBindJSON(&body); err != nil || body.Name == nil && body.Enabled == nil && body.Key == nil && len(body.Plan) == 0 && len(body.Route) == 0 && body.AllowedModels == nil && body.External == nil && body.DailyAudio == nil && body.DailyChats == nil && body.DailyImages == nil && body.MaxParallel == nil {
 		writeError(c, http.StatusBadRequest, errors.New("还没有检测到改动，请修改后再保存"))
 		return
 	}
@@ -91,7 +90,7 @@ func (h *AuthHandler) update(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	item, err := h.service.Update(c.Request.Context(), c.Param("keyID"), body.Name, body.Enabled, body.Key, body.Plan, body.Route, models)
+	item, err := h.service.Update(c.Request.Context(), c.Param("keyID"), body.Name, body.Enabled, body.Key, body.Plan, body.Route, models, body.KeyLimits)
 	if errors.Is(err, repository.ErrNotFound) {
 		writeError(c, http.StatusNotFound, errors.New("这条用户密钥不存在，可能已经被删除"))
 		return
@@ -122,7 +121,7 @@ func toAPIKeyResponse(item repository.APIKey) APIKeyResponse {
 	for i, name := range grants {
 		grants[i] = service.CanonicalModel(name)
 	}
-	return APIKeyResponse{ID: item.ID, Name: item.Name, Role: item.Role, AllowedModels: grants, Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
+	return APIKeyResponse{External: service.ExternalScopes(item), DailyAudio: item.DailyAudio, DailyChats: item.DailyChats, DailyImages: item.DailyImages, MaxParallel: item.MaxParallel, ID: item.ID, Name: item.Name, Role: item.Role, AllowedModels: grants, Plan: strings.Split(item.Plan, ","), Route: strings.Split(item.Route, ","), Enabled: item.Enabled, CreatedAt: item.CreatedAt, LastUsedAt: item.LastUsedAt}
 }
 
 func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
@@ -134,6 +133,11 @@ func toAPIKeyResponses(items []repository.APIKey) []APIKeyResponse {
 }
 
 type APIKeyResponse struct {
+	DailyAudio    int        `json:"daily_audio"`
+	DailyChats    int        `json:"daily_chats"`
+	External      []string   `json:"external"`
+	DailyImages   int        `json:"daily_images"`
+	MaxParallel   int        `json:"max_parallel"`
 	ID            string     `json:"id"`
 	Name          string     `json:"name"`
 	Role          string     `json:"role"`
@@ -145,6 +149,7 @@ type APIKeyResponse struct {
 	LastUsedAt    *time.Time `json:"last_used_at"`
 }
 type CreateAPIKeyRequest struct {
+	service.KeyLimits
 	AllowedModels []string `json:"allowed_models"`
 	Name          string   `json:"name"`
 	Key           string   `json:"key"`
@@ -152,6 +157,7 @@ type CreateAPIKeyRequest struct {
 	Route         []string `json:"route" binding:"omitempty,min=1,dive,oneof=web codex"`
 }
 type UpdateAPIKeyRequest struct {
+	service.KeyLimits
 	AllowedModels []string `json:"allowed_models"`
 	Name          *string  `json:"name"`
 	Enabled       *bool    `json:"enabled"`

@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -34,21 +35,28 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	r := gin.New()
 	auth := service.NewAuthService(repo, cfg.APIKey)
 	identity := Identity(auth)
-	api := r.Group("/api", identity)
+	api := r.Group("/api", identity, Studio(auth))
 	admin := r.Group("/api", identity, Admin)
-	v1 := r.Group("/v1", identity)
+	v1 := r.Group("/v1", identity, PublicAPI)
+	NewAuthHandler(auth, "1.0.0").RegisterLogin(r)
 	NewAuthHandler(auth, "1.0.0").RegisterRoutes(admin)
 	RegisterUpdates(admin, update.New("updates", "1.0.0"), func() { t.Fatal("unexpected restart") })
 	images := service.NewImageService(repo, cfg)
-	NewImageHandler(images).RegisterAssets(r, api, auth)
-	NewConversationHandler(service.NewConversationService(repo)).RegisterRoutes(api)
+	NewImageHandler(images).RegisterAssets(r, r.Group("/api", identity, PublicAPI), auth)
+	history := service.NewConversationService(repo)
+	NewConversationHandler(history).RegisterRoutes(api)
 	accounts := service.NewAccountService(repo, nil)
 	catalog := service.NewCatalogService(accounts, nil, cfg)
-	NewCatalogHandler(catalog, cfg).RegisterRoutes(v1)
+	cat := NewCatalogHandler(catalog, cfg)
+	cat.RegisterRoutes(v1)
 	logs := service.NewLogService(repo)
 	ai := service.NewAIService(accounts, catalog, images, logs, nil, cfg)
-	NewAIHandler(ai, logs).RegisterRoutes(v1)
-	NewAudioHandler(service.NewAudioService(accounts, logs, nil, cfg), logs).RegisterRoutes(v1)
+	ah := NewAIHandler(ai, logs, history)
+	ah.RegisterRoutes(v1)
+	audio := NewAudioHandler(service.NewAudioService(accounts, logs, nil, cfg), logs)
+	audio.RegisterRoutes(v1)
+	RegisterStudio(api, cat, ah, audio)
+	cookies := map[string]*http.Cookie{}
 	NewTaskHandler(service.NewTaskService(repo, ai, cfg)).RegisterRoutes(api)
 
 	call := func(method, path, key, body string, want int) string {
@@ -60,10 +68,16 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		if cookies[key] != nil {
+			req.AddCookie(cookies[key])
+		}
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		if w.Code != want {
 			t.Fatalf("%s %s: got %d want %d (%s)", method, path, w.Code, want, w.Body.String())
+		}
+		if path == "/auth/login" && want == 200 {
+			cookies[key] = w.Result().Cookies()[0]
 		}
 		return w.Body.String()
 	}
@@ -83,8 +97,49 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 		}
 		return result.Key, result.Item.ID
 	}
-	a, id := create(`{"name":"a","allowed_models":["gpt-image-2","text-a"]}`)
-	b, _ := create(`{"name":"b"}`)
+	a, id := create(`{"name":"a","external":["image"],"allowed_models":["gpt-image-2","text-a"]}`)
+	b, _ := create(`{"name":"b","daily_images":6,"max_parallel":2}`)
+	call("POST", "/api/studio/responses", a, `{}`, 401)
+	for _, key := range []string{a, b} {
+		call("POST", "/auth/login", key, "", 200)
+	}
+	// A key with every category switched on but no text grant cannot
+	// use the chat-compatible routes, even for an image request.
+	imageOnly, _ := create(`{"name":"images only","external":["image","audio","chat"],"allowed_models":["gpt-image-2","gpt-tts","gpt-transcribe"]}`)
+	for _, endpoint := range []string{"chat/completions", "responses", "messages"} {
+		response := call("POST", "/v1/"+endpoint, imageOnly, `{"model":"gpt-image-2","input":"draw"}`, 403)
+		if !strings.Contains(response, "当前密钥未开放") {
+			t.Fatal("expected route denial before model resolution")
+		}
+	}
+	own := cookies[a]
+	cookies[a] = cookies[b]
+	call("GET", "/api/studio/models", a, "", 401)
+	cookies[a] = own
+	call("GET", "/api/studio/models", a, "", 200)
+	if !strings.Contains(call("GET", "/api/studio/usage", b, "", 200), `"daily_images":6`) {
+		t.Fatal("quota missing")
+	}
+	for _, path := range []string{"responses", "audio/speech", "audio/transcriptions", "chat/completions", "messages"} {
+		call("POST", "/v1/"+path, a, `{"model":"text-a"}`, 403)
+	}
+	// Web scopes are granted independently. External scope changes must
+	// apply to the existing login and survive explicit removal of all scopes.
+	if !strings.Contains(call("GET", "/api/studio/usage", b, "", 200), `"external":["image","audio"]`) {
+		t.Fatal("unexpected initial scopes")
+	}
+	call("POST", "/api/auth/users/"+id, adminKey, `{"external":[],"daily_chats":1,"daily_audio":1}`, 200)
+	if !strings.Contains(call("GET", "/api/studio/usage", a, "", 200), `"external":[]`) {
+		t.Fatal("all disabled was reset")
+	}
+	call("POST", "/v1/images/generations", a, "", 403)
+	call("POST", "/api/auth/users/"+id, adminKey, `{"external":["chat"]}`, 200)
+	call("POST", "/v1/images/generations", a, "", 403)
+	call("POST", "/v1/responses", a, `{"model":"gpt-image-2","input":"no"}`, 403)
+	call("POST", "/v1/responses", a, `{"tools":[{"type":"image_generation"}]}`, 403)
+	call("POST", "/v1/responses", a, "not json", 400)
+	call("POST", "/v1/audio/speech", a, "", 403)
+	call("POST", "/api/auth/users/"+id, adminKey, `{"external":["image"]}`, 200)
 	if strings.Contains(call("GET", "/api/auth/users", adminKey, "", 200), a) {
 		t.Fatal("raw key exposed")
 	}
@@ -128,8 +183,37 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	call("GET", "/images/"+stored.Rel, b, "", 404)
 	call("GET", parsed.RequestURI()+"0", "", "", 403)
 	call("POST", "/api"+parsed.Path+"/link", b, "", 404)
+	call("POST", "/api/auth/users/"+id, adminKey, `{"external":[]}`, 200)
+	call("POST", "/api"+parsed.Path+"/link", a, "", 403)
+	call("POST", "/api/auth/users/"+id, adminKey, `{"external":["image"]}`, 200)
+	delete(cookies, a)
 	call("DELETE", "/api"+parsed.Path+"/links", a, "", 200)
+	cookies[a] = own
 	call("GET", parsed.RequestURI(), "", "", 403)
+	if err := history.RecordAPIImages(ctx, id, service.ImageRequest{Count: 3, Prompt: "my art", Model: "gpt-image-2"}, []service.ImageResult{{AssetID: stored.AssetID, URL: stored.URL, B64: "do-not-store"}, {Index: 2, AssetID: "last"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var list []struct{ ID int64 }
+	if json.Unmarshal([]byte(call("GET", "/api/conversations?type=image", a, "", 200)), &list) != nil || len(list) != 1 {
+		t.Fatal("API history missing")
+	}
+	entry := fmt.Sprintf("/api/conversations/%d", list[0].ID)
+	detail := call("GET", entry, a, "", 200)
+	if !strings.Contains(detail, parsed.Path) || strings.Contains(detail, "sig=") || strings.Contains(detail, "do-not-store") {
+		t.Fatal("invalid reference")
+	}
+	call("GET", parsed.Path, a, "", 200)
+	var record struct {
+		Messages []struct{ Content json.RawMessage }
+	}
+	var parts []struct {
+		Type  string
+		Index int
+	}
+	if json.Unmarshal([]byte(detail), &record) != nil || len(record.Messages) != 2 || json.Unmarshal(record.Messages[1].Content, &parts) != nil || len(parts) != 3 || parts[0].Type != "image_url" || parts[1].Type != "image_task" || parts[1].Index != 2 || parts[2].Type != "image_url" {
+		t.Fatal("partial batch lost or reordered images")
+	}
+	call("GET", entry, b, "", 404)
 	var renewed struct{ URL string }
 	raw = call("POST", "/api"+parsed.Path+"/link", a, `{"ttl_seconds":60}`, 200)
 	if json.Unmarshal([]byte(raw), &renewed) != nil || renewed.URL == "" {
@@ -142,5 +226,6 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	call("GET", renewed.URL, "", "", 403)
 	call("GET", parsed.Path, a, "", 401)
 	call("POST", "/api/auth/users/"+id, adminKey, `{"enabled":true}`, 200)
+	call("GET", "/api/studio/models", a, "", 401)
 	call("GET", renewed.URL, "", "", 403)
 }

@@ -123,7 +123,16 @@ func (h *ImageHandler) download(c *gin.Context) {
 	c.Data(http.StatusOK, service.ContentType(rel), data)
 }
 func (h *ImageHandler) test(c *gin.Context) {
-	c.JSON(http.StatusOK, gin.H{"result": h.service.TestWebDAV()})
+	var patch map[string]any
+	if c.Request.ContentLength != 0 && c.ShouldBindJSON(&patch) != nil {
+		writeError(c, 400, errors.New("图片存储配置格式不正确"))
+		return
+	}
+	if err := h.service.TestStorage(c.Request.Context(), patch); err != nil {
+		writeError(c, 400, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"result": gin.H{"ok": true, "text": "写入、读取和删除测试均已通过"}})
 }
 func (h *ImageHandler) sync(c *gin.Context) {
 	result, err := h.service.Sync(c.Request.Context())

@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ZaunEkko/chatgpt2api/internal/repository"
@@ -11,6 +13,10 @@ type ConversationService struct{ repo *repository.Repository }
 
 func NewConversationService(repo *repository.Repository) *ConversationService {
 	return &ConversationService{repo: repo}
+}
+
+func (s *ConversationService) RememberChat(ctx context.Context, owner, model string) {
+	s.repo.RememberModel(ctx, owner, "chat", model)
 }
 func (s *ConversationService) List(ctx context.Context, ownerID string, conversationType string) ([]repository.Conversation, error) {
 	return s.repo.Conversations(ctx, ownerID, conversationType)
@@ -67,4 +73,40 @@ type ConversationPatch struct {
 	Model    *string
 	Messages any
 	Extra    map[string]any
+}
+
+// Store one turn per external request, even for n>1. Persist only owner-
+// authenticated asset references: signed links expire and input files may
+// contain private data that should not be duplicated into history.
+func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID string, req ImageRequest, results []ImageResult, failure error) error {
+	settings := map[string]any{"ratio": "auto", "count": req.Count, "quality": req.Quality}
+	w, h, _ := strings.Cut(strings.ToLower(req.Size), "x")
+	width, _ := strconv.Atoi(w)
+	height, _ := strconv.Atoi(h)
+	if width > 0 && height > 0 {
+		settings["width"], settings["height"], settings["ratio"] = width, height, "custom"
+	}
+	kind := "API 生图"
+	if len(req.Images) > 0 {
+		kind = "API 改图"
+	}
+	turn := map[string]any{"model": req.Model, "prompt": req.Prompt, "settings": settings, "references": []any{}, "source": kind}
+	parts := make([]map[string]any, req.Count)
+	for index := range parts {
+		parts[index] = map[string]any{"type": "image_task", "status": "error", "index": index + 1, "error": "第 " + strconv.Itoa(index+1) + " 张生成失败"}
+	}
+	for _, result := range results {
+		if result.Index >= 0 && result.Index < len(parts) {
+			parts[result.Index] = map[string]any{"type": "image_url", "index": result.Index + 1, "image_url": map[string]string{"url": "/assets/" + result.AssetID}}
+		}
+	}
+	reply := map[string]any{"role": "assistant", "content": parts, "image_turn": turn}
+	if failure != nil {
+		reply["content"] = "图片请求未完成，请检查调用结果后重试。"
+	}
+	_, err := s.Create(ctx, repository.Conversation{OwnerID: ownerID, Title: kind + " · " + title(req.Prompt), Type: "image", Model: req.Model,
+		Messages: []map[string]any{{"role": "user", "content": req.Prompt}, reply},
+		Extra:    map[string]any{"source": "api", "image_settings": settings},
+	})
+	return err
 }

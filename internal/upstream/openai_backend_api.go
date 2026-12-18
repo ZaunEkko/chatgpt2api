@@ -98,11 +98,11 @@ func (u *OpenAIBackendAPI) Me(ctx context.Context) (string, error) {
 	return result.Email, err
 }
 
-func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
+func (u *OpenAIBackendAPI) AccountLimits(ctx context.Context) (int, string, *int, error) {
 	payload := map[string]any{"gizmo_id": nil, "requested_default_model": nil, "conversation_id": nil, "conversation_origin": nil, "system_hints": nil, "timezone": "Asia/Shanghai", "timezone_offset_min": -480}
 	response, err := u.request(ctx, http.MethodPost, "/backend-api/conversation/init", payload, nil)
 	if err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
 	defer response.Body.Close()
 	var result struct {
@@ -113,14 +113,25 @@ func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
 		} `json:"limits_progress"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
-		return 0, "", err
+		return 0, "", nil, err
 	}
+	var images int
+	var reset string
+	var reason *int
 	for _, limit := range result.Limits {
-		if limit.Feature == "image_gen" {
-			return limit.Remaining, limit.ResetAfter, nil
+		switch limit.Feature {
+		case "image_gen":
+			images, reset = limit.Remaining, limit.ResetAfter
+		case "reason":
+			reason = &limit.Remaining
 		}
 	}
-	return 0, "", nil
+	return images, reset, reason, nil
+}
+
+func (u *OpenAIBackendAPI) QuotaInfo(ctx context.Context) (int, string, error) {
+	n, reset, _, err := u.AccountLimits(ctx)
+	return n, reset, err
 }
 
 func (u *OpenAIBackendAPI) StartConversation(ctx context.Context, messages []map[string]any, model string, effort string, hints []string, search bool, delta func(string) error, createdCallbacks ...func(string) error) (string, error) {
@@ -181,8 +192,19 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 	if err != nil {
 		return "", "", err
 	}
-	defer response.Body.Close()
-	return readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	id, mid, streamErr := readConversationSSEWithMessage(response.Body, delta, requireText, created)
+	response.Body.Close()
+	if !errors.Is(streamErr, errStreamHandoff) {
+		return id, mid, streamErr
+	}
+	var userID string
+	for _, message := range converted {
+		author, _ := message["author"].(map[string]any)
+		if author["role"] == "user" {
+			userID, _ = message["id"].(string)
+		}
+	}
+	return finishHandoff(ctx, id, userID, u.Conversation, delta)
 }
 
 // prepareConversation 在发起对话前换取 conduit token。
@@ -507,7 +529,7 @@ func (u *OpenAIBackendAPI) conversationPayload(messages []map[string]any, model 
 		payload["system_hints"] = hints
 	}
 	value := ConvertThinkingEffort(effort)
-	if value == "" {
+	if value == "" && effort == "" {
 		value = ConvertThinkingEffort(u.options.DefaultThinkingEffort)
 	}
 	if value != "" {

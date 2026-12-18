@@ -72,6 +72,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
       - name: Test and package embedded web and API
         run: |
           test "v$(tr -d '\r\n' < VERSION)" = "$GITHUB_REF_NAME"

@@ -9,6 +9,11 @@ import (
 )
 
 type APIKey struct {
+	External      []string  `gorm:"serializer:json;type:text"`
+	DailyAudio    int       `gorm:"not null;default:0"`
+	DailyChats    int       `gorm:"not null;default:0"`
+	DailyImages   int       `gorm:"not null;default:0"`
+	MaxParallel   int       `gorm:"not null;default:0"`
 	ID            string    `gorm:"type:varchar(32);primaryKey"`
 	Name          string    `gorm:"type:varchar(255);not null;uniqueIndex:api_key_role_name"`
 	Role          string    `gorm:"type:varchar(16);not null;uniqueIndex:api_key_role_name"`
@@ -81,5 +86,10 @@ func (r *Repository) SaveAPIKey(ctx context.Context, item APIKey) error {
 }
 
 func (r *Repository) DeleteAPIKey(ctx context.Context, id string) error {
-	return r.db.WithContext(ctx).Delete(&APIKey{}, "id = ?", id).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&ModelPreference{}, "owner_id = ?", id).Error; err != nil {
+			return err
+		}
+		return tx.Delete(&APIKey{}, "id = ?", id).Error
+	})
 }

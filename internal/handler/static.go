@@ -2,8 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"fmt"
 	"io/fs"
 	"net/http"
 	"path"
@@ -19,17 +17,6 @@ func Static(web fs.FS) gin.HandlerFunc {
 	page, err := fs.ReadFile(web, "index.html")
 	if err != nil {
 		panic(err)
-	}
-	assets := map[string]string{}
-	for _, name := range []string{"index.js", "index.css", "brand.png"} {
-		data, err := fs.ReadFile(web, name)
-		if err != nil {
-			panic(err)
-		}
-		hash := sha256.Sum256(data)
-		url := fmt.Sprintf("static/%x/%s", hash[:12], name)
-		assets[url] = name
-		page = bytes.ReplaceAll(page, []byte("/"+name+`"`), []byte("/"+url+`"`))
 	}
 	return func(c *gin.Context) {
 		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
@@ -49,17 +36,16 @@ func Static(web fs.FS) gin.HandlerFunc {
 			http.ServeContent(c.Writer, c.Request, name, time.Time{}, bytes.NewReader(page))
 			return
 		}
-		cache := "no-cache"
-		if asset, ok := assets[name]; ok {
-			name = asset
-			cache = "public, max-age=31536000, immutable"
+		if !fs.ValidPath(name) || !strings.HasPrefix(name, "static/") {
+			c.Status(404)
+			return
 		}
 		data, err := fs.ReadFile(web, name)
 		if err != nil {
 			c.Status(404)
 			return
 		}
-		c.Header("Cache-Control", cache)
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
 		http.ServeContent(c.Writer, c.Request, name, time.Time{}, bytes.NewReader(data))
 	}
 }

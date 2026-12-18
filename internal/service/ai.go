@@ -28,6 +28,7 @@ import (
 )
 
 type AIService struct {
+	gate     imageGate
 	accounts *AccountService
 	catalog  *CatalogService
 	images   *ImageService
@@ -43,6 +44,7 @@ type cachedProtocol struct {
 }
 
 type ImageRequest struct {
+	ticket         *imageTicket
 	Prompt         string
 	Model          string
 	Count          int
@@ -61,6 +63,7 @@ type ImageRequest struct {
 	MaskMIMEs      []string
 }
 type ImageResult struct {
+	Index         int
 	AssetID       string
 	B64           string
 	URL           string
@@ -134,7 +137,7 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 		emitted := false
 		callLog.Add("开始准备上游请求", map[string]any{"model": backendModel, "thinking_effort": effort, "search": search})
 		raw, clean := "", ""
-		conversationID, err = client.StartConversation(ctx, messages, requestID, effort, nil, search, func(value string) error {
+		emit := func(value string) error {
 			emitted = true
 			if search {
 				raw += value
@@ -153,7 +156,18 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 				return delta(value)
 			}
 			return nil
-		})
+		}
+		conversationID, err = client.StartConversation(ctx, messages, requestID, effort, nil, search, emit)
+		// Only a confirmed empty terminal completion may fall back. Never
+		// replay an ambiguous timeout, a tool call or a partial text stream.
+		if errors.Is(err, chatgpt.ErrEmptyCompletion) && !emitted && !search && effort == "" && s.config.ThinkingEffort == "max" && ctx.Err() == nil {
+			callLog.Add("最大思考未返回正文，改用自动思考重试一次", nil)
+			if s.config.Account.RemoveConversation && conversationID != "" {
+				client.DeleteConversation(ctx, conversationID)
+			}
+			client = chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
+			conversationID, err = client.StartConversation(ctx, messages, requestID, "auto", nil, false, emit)
+		}
 		if err == nil {
 			s.accounts.MarkTextUsed(ctx, token)
 			if s.config.Account.RemoveConversation && conversationID != "" {
@@ -171,6 +185,9 @@ func (s *AIService) Text(ctx context.Context, modelName string, messages []map[s
 			continue
 		}
 		s.accounts.RemoveInvalid(ctx, token)
+	}
+	if err == nil && strings.TrimSpace(output.String()) == "" {
+		err = errors.New("模型没有返回正文，请重新发送。")
 	}
 	if err == nil {
 		callLog.Update(map[string]any{"conversation_id": conversationID})
@@ -350,19 +367,27 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, imageRetryable(imageErr), imageErr
 	}
-	stored, err := s.images.SaveOwned(ctx, data, request.BaseURL, callLog.identity)
+	stored, err := s.images.saveGenerated(ctx, data, request.BaseURL, callLog.identity, request.ticket.day)
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, true, imageErr
 	}
-	result := ImageResult{B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt}
+	result := ImageResult{Index: index, B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt}
 	callLog.Add("图片已保存", map[string]any{"position": index, "asset_id": stored.AssetID})
 	success = true
 	return result, false, nil
 }
 
-func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) ([]ImageResult, error) {
+func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *CallLog) (out []ImageResult, failure error) {
+	defer func() {
+		if request.ticket != nil {
+			s.settle(request.ticket, len(out))
+		}
+		if failure != nil {
+			callLog.Save("调用失败", "failed", map[string]any{"error": failure.Error()})
+		}
+	}()
 	if request.Model == "" || request.Model == "auto" {
 		var err error
 		request.Model, err = s.ResolveModel(ctx, callLog.identity, request.Model, true)
@@ -386,14 +411,28 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	if s.config.BaseURL != "" {
 		request.BaseURL = s.config.BaseURL
 	}
+	if request.ticket == nil {
+		var err error
+		request.ticket, err = s.reserve(ctx, callLog.identity, request.Count)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slots := make(chan struct{}, request.ticket.slots)
 	request.Images = applyMasks(request.Images, request.Masks)
 	results := make([]ImageResult, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
 	for index := range request.Count {
+		slots <- struct{}{}
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
+			defer func() { <-slots }()
+			if ctx.Err() != nil {
+				errs <- ctx.Err()
+				return
+			}
 			for attempt := 0; ; attempt++ {
 				result, retryable, err := s.generateImage(ctx, request, callLog, index)
 				if err == nil {
@@ -401,6 +440,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 					return
 				}
 				if !retryable || attempt >= s.config.Image.AccountRetries || ctx.Err() != nil {
+					callLog.Add("单张生成失败", map[string]any{"position": index, "error": err.Error()})
 					errs <- err
 					return
 				}
@@ -410,7 +450,8 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	wait.Wait()
 	close(errs)
-	if err := <-errs; err != nil {
+	results = slices.DeleteFunc(results, func(result ImageResult) bool { return result.AssetID == "" })
+	if err := <-errs; err != nil && len(results) == 0 {
 		detail := map[string]any{"error": err.Error()}
 		var imageErr *ImageError
 		if errors.As(err, &imageErr) {
@@ -421,9 +462,14 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	}
 	urls := make([]string, 0, len(results))
 	for _, result := range results {
-		urls = append(urls, result.URL)
+		urls = append(urls, "/assets/"+result.AssetID)
 	}
-	callLog.Save("调用完成", "success", map[string]any{"urls": urls})
+	detail := map[string]any{"urls": urls, "requested": request.Count, "completed": len(results)}
+	if len(results) < request.Count {
+		callLog.Save("部分成功", "partial", detail)
+	} else {
+		callLog.Save("调用完成", "success", detail)
+	}
 	return results, nil
 }
 

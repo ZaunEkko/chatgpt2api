@@ -24,25 +24,44 @@ func (h *CatalogHandler) RegisterRoutes(router *gin.RouterGroup) { router.GET("/
 
 func (h *CatalogHandler) list(c *gin.Context) {
 	refresh, _ := strconv.ParseBool(c.Query("refresh"))
-	ids, err := h.service.Visible(c.Request.Context(), identity(c), refresh)
+	viewer := identity(c)
+	ids, err := h.service.Visible(c.Request.Context(), viewer, refresh)
 	if err != nil {
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
-	defaultImage := h.service.Preferred(identity(c), ids, true)
-	defaultText := h.service.Preferred(identity(c), ids, false)
+	defaultImage := h.service.Preferred(viewer, ids, true)
+	defaultText := h.service.Preferred(viewer, ids, false)
 	data := make([]gin.H, 0, len(ids))
+	c.Header("Cache-Control", "private, no-store")
+	external := c.FullPath() == "/v1/models" && viewer.Role != "admin"
+	var recent map[string]string
+	if c.FullPath() == "/api/studio/models" {
+		recent = h.service.RecentModels(c.Request.Context(), viewer)
+		if viewer.Role == "admin" && !slices.Contains(ids, "auto") && slices.ContainsFunc(ids, func(id string) bool {
+			return service.APIModelScope(id) == "chat"
+		}) {
+			ids = append([]string{"auto"}, ids...)
+		}
+	}
 	for _, id := range ids {
+		scope := service.APIModelScope(id)
+		if external && (scope == "" || !viewer.MayCall(scope)) {
+			continue
+		}
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if id == "gpt-tts" || id == "gpt-transcribe" {
+		if scope == "audio" {
 			item["type"] = "audio"
 		}
-		if service.IsImageModel(id) {
+		if scope == "image" {
 			item["type"] = "image"
 			item["route"] = service.ImageRoute(id)
 		}
 		if id == defaultImage || id == defaultText {
 			item["default"] = true
+		}
+		if recent[scope] == id || (id == "auto" && recent["chat"] == id) {
+			item["recent"] = true
 		}
 		data = append(data, item)
 	}
@@ -52,7 +71,14 @@ func (h *CatalogHandler) list(c *gin.Context) {
 func (h *CatalogHandler) RegisterAdmin(router *gin.RouterGroup) {
 	router.GET("/auth/model-catalog", func(c *gin.Context) {
 		refresh, _ := strconv.ParseBool(c.Query("refresh"))
-		entries, partial, err := h.service.Snapshot(c.Request.Context(), refresh)
+		var entries []service.ModelEntry
+		var partial bool
+		var err error
+		if plans := c.Query("text_plans"); plans != "" {
+			entries, partial, err = h.service.ProbeText(c.Request.Context(), strings.Split(plans, ","))
+		} else {
+			entries, partial, err = h.service.Snapshot(c.Request.Context(), refresh)
+		}
 		if err != nil {
 			writeError(c, 502, err)
 			return
@@ -60,6 +86,7 @@ func (h *CatalogHandler) RegisterAdmin(router *gin.RouterGroup) {
 		data := []service.ModelEntry{}
 		seen := map[service.ModelEntry]bool{}
 		for _, e := range entries {
+			e.PublicID = service.PublicImageID(e)
 			e.Account = 0
 			e.RequestID = ""
 			if e.ID == "auto" || seen[e] {

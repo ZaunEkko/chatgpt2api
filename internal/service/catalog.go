@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -22,6 +23,7 @@ type ModelEntry struct {
 	Route     string `json:"route"`
 	Account   int64  `json:"-"`
 	RequestID string `json:"-"`
+	PublicID  string `json:"public_id,omitempty"`
 	Preset    bool   `json:"preset,omitempty"`
 }
 
@@ -42,6 +44,14 @@ func NewCatalogService(accounts *AccountService, proxy *ProxyService, cfg *confi
 	s := &CatalogService{accounts: accounts, proxy: proxy, config: cfg}
 	s.lookup = s.fetch
 	return s
+}
+
+func (s *CatalogService) RecentModels(ctx context.Context, viewer Identity) map[string]string {
+	models, err := s.accounts.repo.RecentModels(ctx, viewer.ID)
+	if err != nil {
+		log.Printf("read studio preferences: %T", err)
+	}
+	return models
 }
 
 func (s *CatalogService) fetch(ctx context.Context, a repository.Account, route string) ([]map[string]any, error) {
@@ -185,6 +195,68 @@ func (s *CatalogService) discover(ctx context.Context, a repository.Account) ([]
 		}
 	}
 	return entries, partial
+}
+
+// ProbeText reads the Web catalog at grant-edit time, once per selected
+// plan. Failed accounts may be replaced only by peers of the same plan.
+// The per-account routing table still governs actual requests.
+func (s *CatalogService) ProbeText(ctx context.Context, plans []string) ([]ModelEntry, bool, error) {
+	accounts, err := s.accounts.repo.ActiveAccounts(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	groups := map[string][]repository.Account{}
+	for _, a := range accounts {
+		if a.Email != nil && a.AccessToken != "" && slices.Contains(plans, a.Type) {
+			groups[a.Type] = append(groups[a.Type], a)
+		}
+	}
+	deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var rows []ModelEntry
+	partial := false
+	for _, group := range groups {
+		wg.Go(func() {
+			for _, a := range group {
+				if deadline.Err() != nil {
+					break
+				}
+				attempt, stop := context.WithTimeout(deadline, 4*time.Second)
+				a.IsCodex = false // this is only a probe of Web text models
+				found, failed := s.discover(attempt, a)
+				stop()
+				if failed {
+					continue
+				}
+				text := slices.DeleteFunc(found, func(e ModelEntry) bool { return e.Type != "" })
+				if len(text) == 0 {
+					continue
+				}
+				mu.Lock()
+				rows = append(rows, text...)
+				mu.Unlock()
+				// Expose changes to this account immediately. Do not copy its
+				// capabilities to the other accounts sharing the plan.
+				s.mu.Lock()
+				if s.entries != nil {
+					updated := slices.DeleteFunc(slices.Clone(s.entries), func(e ModelEntry) bool { return e.Account == a.ID && e.Type == "" })
+					s.entries = append(updated, text...)
+				}
+				s.mu.Unlock()
+				return
+			}
+			mu.Lock()
+			partial = true
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	return s.filtered(rows, partial)
 }
 
 // Check live pool membership even on cache hits. Key by account, credential,

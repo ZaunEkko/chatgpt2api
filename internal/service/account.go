@@ -348,7 +348,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 	if err != nil {
 		return repository.Account{}, err
 	}
-	remaining, resetAfter, err := chatgpt.NewOpenAIBackendAPI(active, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+	remaining, resetAfter, reasoning, err := chatgpt.NewOpenAIBackendAPI(active, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).AccountLimits(ctx)
 	if err != nil && invalidTokenError(err) {
 		refreshed, _ := s.refreshToken(ctx, item, true)
 		if refreshed != active {
@@ -356,7 +356,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 			if err != nil {
 				return repository.Account{}, err
 			}
-			remaining, resetAfter, err = chatgpt.NewOpenAIBackendAPI(refreshed, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).QuotaInfo(ctx)
+			remaining, resetAfter, reasoning, err = chatgpt.NewOpenAIBackendAPI(refreshed, item.Proxy, s.proxy, s.proxy.config).WithAccountID(item.AccountID).AccountLimits(ctx)
 			active = refreshed
 		}
 	}
@@ -374,7 +374,7 @@ func (s *AccountService) remoteInfo(ctx context.Context, token string) (reposito
 		item.Status = "正常"
 	}
 	item.LastError = nil
-	return s.repo.UpdateAccount(ctx, email, map[string]any{"quota": item.Quota, "remaining": item.Remaining, "reset_after": item.ResetAfter, "status": item.Status, "last_error": nil})
+	return s.repo.UpdateAccount(ctx, email, map[string]any{"reason_remaining": reasoning, "quota": item.Quota, "remaining": item.Remaining, "reset_after": item.ResetAfter, "status": item.Status, "last_error": nil})
 }
 
 func itemTokens(items []repository.Account) []string {

@@ -78,6 +78,13 @@ type ImageSettings struct {
 type ImageStorage struct {
 	Enabled        bool   `yaml:"enabled" json:"enabled"`
 	Mode           string `yaml:"mode" json:"mode"`
+	S3Endpoint     string `yaml:"s3_endpoint" json:"s3_endpoint"`
+	S3Bucket       string `yaml:"s3_bucket" json:"s3_bucket"`
+	S3Region       string `yaml:"s3_region" json:"s3_region"`
+	S3Prefix       string `yaml:"s3_prefix" json:"s3_prefix"`
+	S3AccessKey    string `yaml:"s3_access_key" json:"-"`
+	S3SecretKey    string `yaml:"s3_secret_key" json:"-"`
+	S3PathStyle    bool   `yaml:"s3_path_style" json:"s3_path_style"`
 	WebDAVURL      string `yaml:"webdav_url" json:"webdav_url"`
 	WebDAVUsername string `yaml:"webdav_username" json:"webdav_username"`
 	WebDAVPassword string `yaml:"webdav_password" json:"-"`
@@ -132,7 +139,7 @@ func Load(path string) (*Config, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, MinFreeMB: 500, Storage: ImageStorage{Mode: "local", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
+	cfg := &Config{DefaultModel: "auto", ThinkingEffort: "auto", MaxUploadMB: 50, Port: "3000", Version: "0.0.0", path: path, raw: map[string]any{}, Account: AccountSettings{RefreshIntervalMinute: 5, AutoRemoveInvalid: true}, Image: ImageSettings{RetentionDays: 30, PollTimeoutSeconds: 300, PollIntervalSeconds: 5, PollInitialWaitSeconds: 10, AccountConcurrency: 3, AccountRetries: 2, MinFreeMB: 500, Storage: ImageStorage{Mode: "local", S3Region: "us-east-1", S3Prefix: "chatgpt2api/images", WebDAVRootPath: "chatgpt2api/images"}}, Cache: CacheSettings{Enabled: true, TTLSeconds: 60, MaxEntries: 256, StreamCache: true, NormalizeMessages: true, DropAdjacentDuplicates: true}}
 	if len(data) > 0 {
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, err
@@ -206,6 +213,24 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		}
 		values["image_retention_days"] = days
 	}
+	var nextStorage map[string]any
+	if value, ok := values["image_storage"]; ok {
+		patch, ok := value.(map[string]any)
+		if !ok {
+			return nil, ErrStorage
+		}
+		next, err := c.Image.Storage.Merge(patch)
+		if err != nil {
+			return nil, err
+		}
+		data, err := yaml.Marshal(next)
+		if err != nil {
+			return nil, err
+		}
+		if err = yaml.Unmarshal(data, &nextStorage); err != nil {
+			return nil, err
+		}
+	}
 	image, _ := c.raw["image"].(map[string]any)
 	if image == nil {
 		image = map[string]any{}
@@ -228,15 +253,8 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 			delete(values, field)
 		}
 	}
-	if value, ok := values["image_storage"]; ok {
-		if storage, ok := value.(map[string]any); ok {
-			previous, _ := image["storage"].(map[string]any)
-			if storage["webdav_password"] == nil || storage["webdav_password"] == "" {
-				storage["webdav_password"] = previous["webdav_password"]
-			}
-			delete(storage, "has_webdav_password")
-		}
-		image["storage"] = value
+	if nextStorage != nil {
+		image["storage"] = nextStorage
 		delete(values, "image_storage")
 	}
 	c.raw["image"], c.raw["account"] = image, account
@@ -295,6 +313,10 @@ func (c *Config) publicLocked() map[string]any {
 	storage := map[string]any{}
 	data, _ := yaml.Marshal(c.Image.Storage)
 	yaml.Unmarshal(data, &storage)
+	storage["has_s3_access_key"] = c.Image.Storage.S3AccessKey != ""
+	storage["has_s3_secret_key"] = c.Image.Storage.S3SecretKey != ""
+	delete(storage, "s3_access_key")
+	delete(storage, "s3_secret_key")
 	storage["has_webdav_password"] = c.Image.Storage.WebDAVPassword != ""
 	delete(storage, "webdav_password")
 	result["image_storage"] = storage

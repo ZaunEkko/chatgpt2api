@@ -12,8 +12,13 @@
 !internal/**/
 !internal/**/*.go
 internal/**/*_test.go
-!web/
 !web/index.html
-!web/index.css
-!web/index.js
+!web/package.json
+!web/package-lock.json
+!web/vite.config.ts
+!web/tsconfig.json
+!web/src/
+!web/src/**
 !web/brand.png
+web/node_modules/
+web/dist/
