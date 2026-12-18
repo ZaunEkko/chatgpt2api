@@ -52,7 +52,7 @@ export default function Docs({ user }: { user: Session }) {
       !!image,
       '图片生成',
       '/v1/images/generations',
-      'n 为 1–10 张。只传 prompt 时用同一描述生成多张；逐张生成可传 prompts: ["日出", "日落"] 和 n: 2，prompt 作为共同要求。数量不符会拒绝请求。size 为尺寸，quality 为质量。返回 data[].url 和 asset_id，链接一小时有效。改用 b64_json 可获取图片内容。部分成功时只返回成功项，index 从 0 开始，failed_count 为失败张数。',
+      'n 为 1–10 张。只传 prompt 时用同一描述生成多张；逐张生成可传 prompts: ["日出", "日落"] 和 n: 2，prompt 作为共同要求。数量不符会拒绝请求。size 为尺寸，quality 为质量。output_format 可选 png（默认）、jpeg、webp、gif，background 可选 auto、transparent、opaque，output_compression 为 jpeg 和 webp 的压缩率 0–100；网页线路无法指定格式和背景，返回的 output_format 和 size 以实际图片为准。返回 data[].url 和 asset_id，链接一小时有效。改用 b64_json 可获取图片内容。部分成功时只返回成功项，index 从 0 开始，failed_count 为失败张数。',
       { model: image?.id, prompt: '白底蓝墨水山脉插画', n: 1, size: '1024x1024', response_format: 'url' },
     ],
     [

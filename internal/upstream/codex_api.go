@@ -113,11 +113,13 @@ func (c *CodexAPI) ImageInput(prompt string, images []string) []map[string]any {
 	return []map[string]any{{"role": "user", "content": content}}
 }
 
-func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string) (*CodexImage, error) {
+func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string, output ImageOutput) (*CodexImage, error) {
 	if IsNativeImageVariant(imageModel) {
-		return c.nativeImage(ctx, prompt, imageModel, images, size, quality)
+		return c.nativeImage(ctx, prompt, imageModel, images, size, quality, output)
 	}
-	payload := map[string]any{"model": model, "instructions": "Use the image_generation tool to create exactly one image for the user's request. Return the generated image result.", "store": false, "input": c.ImageInput(prompt, images), "tools": []map[string]any{{"type": "image_generation", "model": imageModel, "action": map[bool]string{true: "edit", false: "generate"}[len(images) > 0], "size": size, "quality": quality, "output_format": "png"}}, "tool_choice": map[string]string{"type": "image_generation"}, "parallel_tool_calls": false, "stream": true}
+	tool := map[string]any{"type": "image_generation", "model": imageModel, "action": map[bool]string{true: "edit", false: "generate"}[len(images) > 0], "size": size, "quality": quality}
+	output.Apply(tool)
+	payload := map[string]any{"model": model, "instructions": "Use the image_generation tool to create exactly one image for the user's request. Return the generated image result.", "store": false, "input": c.ImageInput(prompt, images), "tools": []map[string]any{tool}, "tool_choice": map[string]string{"type": "image_generation"}, "parallel_tool_calls": false, "stream": true}
 	data, _ := json.Marshal(payload)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseurl, bytes.NewReader(data))
 	if err != nil {

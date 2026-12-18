@@ -55,14 +55,15 @@ func (s *ImageService) saveGenerated(ctx context.Context, data []byte, baseURL s
 	rand.Read(nonce[:])
 	id := hex.EncodeToString(nonce[:])
 	now := time.Now()
-	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), id+".png"))
+	ext, contentType := imageFileType(ImageFormat(data))
+	rel := filepath.ToSlash(filepath.Join(now.Format("2006"), now.Format("01"), now.Format("02"), id+ext))
 	settings := s.config.ImageStorageSettings()
 	if err := settings.Validate(); err != nil {
 		return StoredImage{}, err
 	}
 	local := settings.Local()
 	width, height := imageSize(data)
-	item := repository.File{OwnerID: owner.ID, AssetID: id, Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: "image/png", Storage: "local", Local: local, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{OwnerID: owner.ID, AssetID: id, Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: contentType, Storage: "local", Local: local, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
 	link, err := s.Link(ctx, item, baseURL, 3600)
 	if err != nil {
 		return StoredImage{}, err
@@ -515,7 +516,7 @@ func (s *ImageService) CleanupExpired(ctx context.Context) error {
 				return nil
 			}
 			stem := strings.TrimSuffix(path, "_thumbnail.png")
-			for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp"} {
+			for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif"} {
 				if _, err := os.Stat(stem + ext); err == nil {
 					return nil
 				}
@@ -605,7 +606,7 @@ func isImagePath(path string) bool {
 		return false
 	}
 	switch strings.ToLower(filepath.Ext(name)) {
-	case ".png", ".jpg", ".jpeg", ".webp":
+	case ".png", ".jpg", ".jpeg", ".webp", ".gif":
 		return true
 	default:
 		return false

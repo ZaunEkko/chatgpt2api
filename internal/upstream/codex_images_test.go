@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"image/png"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestExplicitImageVariant(t *testing.T) {
 			path = "/images/edits"
 			refs = []string{"iVBORw0KGgo="}
 		}
-		url, body, err := nativeImageRequest("https://example.test/responses", "square", model, refs, "1024x1024", "low")
+		url, body, err := nativeImageRequest("https://example.test/responses", "square", model, refs, "1024x1024", "low", ImageOutput{})
 		var data map[string]any
 		if err != nil || url != "https://example.test"+path || json.Unmarshal(body, &data) != nil || data["model"] != model || (data["images"] != nil) != edit || data["tools"] != nil {
 			t.Fatal(url, string(body), err)
@@ -64,5 +65,41 @@ func TestExplicitImageVariant(t *testing.T) {
 		if _, err := readNativeImage(strings.NewReader(bad), model); err == nil {
 			t.Fatal("accepted invalid image", bad)
 		}
+	}
+}
+
+func TestImageOutputReachesUpstream(t *testing.T) {
+	const model = "gpt-image-2.6-sunburst"
+	read := func(output ImageOutput) map[string]any {
+		_, body, err := nativeImageRequest("https://example.test/responses", "square", model, nil, "1024x1024", "high", output)
+		var data map[string]any
+		if err != nil || json.Unmarshal(body, &data) != nil {
+			t.Fatal(string(body), err)
+		}
+		return data
+	}
+	if data := read(ImageOutput{}); data["output_format"] != "png" || data["background"] != nil || data["output_compression"] != nil {
+		t.Fatal("zero output must keep the PNG default", data)
+	}
+	level := 60
+	data := read(ImageOutput{Format: "webp", Compression: &level, Background: "transparent"})
+	if data["output_format"] != "webp" || data["background"] != "transparent" || data["output_compression"] != float64(60) {
+		t.Fatal("output fields not forwarded", data)
+	}
+	tool := map[string]any{}
+	ImageOutput{Format: "gif", Compression: &level}.Apply(tool)
+	if tool["output_format"] != "gif" || tool["output_compression"] != nil {
+		t.Fatal("compression must only reach lossy formats", tool)
+	}
+}
+
+func TestNativeImageAcceptsRequestedFormats(t *testing.T) {
+	var data bytes.Buffer
+	if err := jpeg.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2)), nil); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"data":[{"b64_json":%q}]}`, base64.StdEncoding.EncodeToString(data.Bytes()))
+	if _, err := readNativeImage(strings.NewReader(body), "gpt-image-2.6-sunburst"); err != nil {
+		t.Fatal("rejected a JPEG the request asked for", err)
 	}
 }

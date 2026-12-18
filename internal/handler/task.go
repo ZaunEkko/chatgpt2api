@@ -53,7 +53,12 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 	if body.Quality == "" {
 		body.Quality = "auto"
 	}
-	request := service.ImageRequest{Prompt: body.Prompt, Prompts: body.Prompts, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", BaseURL: requestBaseURL(c)}
+	output, err := service.ParseImageOutput(body.OutputFormat, body.Background, body.OutputCompression)
+	if err != nil {
+		writeError(c, http.StatusBadRequest, err)
+		return
+	}
+	request := service.ImageRequest{Prompt: body.Prompt, Prompts: body.Prompts, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", Output: output, BaseURL: requestBaseURL(c)}
 	if err := request.ValidatePrompts(); err != nil {
 		writeImageInputError(c, err)
 		return
@@ -113,4 +118,8 @@ type ImageGenerationRequest struct {
 	Count     int      `json:"n"`
 	Size      string   `json:"size"`
 	Quality   string   `json:"quality"`
+	// Optional output fields, same meaning as in /v1/images/generations.
+	OutputFormat      string `json:"output_format"`
+	Background        string `json:"background"`
+	OutputCompression *int   `json:"output_compression"`
 }

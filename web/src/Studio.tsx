@@ -337,12 +337,15 @@ export default function Studio({ user }: { user: Session }) {
     set({ ...initial, ...turn.settings })
   }
   async function generate(turn: Turn, retryIndex?: number) {
-    const { ratio, width, height, quality } = turn.settings
+    const { ratio, width, height, quality, format, background } = { ...initial, ...turn.settings }
     const body = {
       model: turn.model,
       ...imagePayload(turn.prompt, turn.settings.count, turn.batch, retryIndex),
       size: ratio === 'auto' ? 'auto' : width + 'x' + height,
       quality,
+      // Send only non-default output options so older turns replay unchanged.
+      ...(format !== 'png' && { output_format: format }),
+      ...(background !== 'auto' && { background }),
     }
     if (!turn.references.length) return api<Task>('/api/tasks/image-generation', body)
     const form = new FormData()

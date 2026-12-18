@@ -141,3 +141,38 @@ func testContext(request *http.Request) *gin.Context {
 	context.Set("identity", service.Identity{ID: "test", Role: "admin"})
 	return context
 }
+
+func TestImageOutputOptions(t *testing.T) {
+	req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "icon", "output_format": "webp", "background": "transparent", "output_compression": 80})
+	if err != nil || req.Output.Format != "webp" || req.Output.Background != "transparent" || req.Output.Compression == nil || *req.Output.Compression != 80 {
+		t.Fatal("JSON output options not parsed", err, req.Output)
+	}
+	if req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "plain"}); err != nil || req.Output.Format != "" || req.Output.Background != "" {
+		t.Fatal("omitted options must keep defaults", err, req.Output)
+	}
+	for _, body := range []map[string]any{
+		{"prompt": "x", "output_format": "svg"},
+		{"prompt": "x", "output_format": "jpeg", "background": "transparent"},
+		{"prompt": "x", "output_format": "jpeg", "output_compression": 1.5},
+	} {
+		if _, err := parseJSONImageRequest(t, "/v1/images/generations", body); err == nil {
+			t.Fatal("accepted invalid output options", body)
+		}
+	}
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	writer.WriteField("prompt", "edit")
+	writer.WriteField("output_format", "gif")
+	writer.WriteField("background", "opaque")
+	part, err := writer.CreateFormFile("image", "ref.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write([]byte("reference"))
+	writer.Close()
+	c := testContext(httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf))
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	if req, err := parseImageRequest(c, allowParsedModel); err != nil || req.Output.Format != "gif" || req.Output.Background != "opaque" {
+		t.Fatal("multipart output options not parsed", err, req.Output)
+	}
+}

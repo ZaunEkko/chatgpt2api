@@ -142,7 +142,8 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 func (s *TaskService) finishImage(ctx context.Context, task repository.Task, request ImageRequest, results []ImageResult) {
 	output := make([]repository.TaskResult, 0, len(results))
 	for _, result := range results {
-		output = append(output, repository.TaskResult{TaskID: task.ID, Position: result.Index, Type: "image", Name: "image-" + strconv.Itoa(result.Index+1) + ".png", URL: "/assets/" + result.AssetID, RevisedPrompt: result.RevisedPrompt, ContentType: "image/png"})
+		ext, contentType := imageFileType(result.Format)
+		output = append(output, repository.TaskResult{TaskID: task.ID, Position: result.Index, Type: "image", Name: "image-" + strconv.Itoa(result.Index+1) + ext, URL: "/assets/" + result.AssetID, RevisedPrompt: result.RevisedPrompt, ContentType: contentType})
 	}
 	task.InputTokens, task.OutputTokens, task.TotalTokens = imageTaskUsage(request, results)
 	task.Status, task.Progress = "success", ""

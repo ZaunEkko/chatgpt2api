@@ -557,6 +557,17 @@ func (h *AIHandler) images(c *gin.Context) {
 		data = append(data, item)
 	}
 	response := gin.H{"created": time.Now().Unix(), "data": data, "usage": service.ImageUsage(request, results)}
+	// Like the official API, describe the returned images at the top level.
+	// These are read from the bytes, so they stay honest when a route
+	// could not honor the requested format.
+	if len(results) > 0 {
+		if results[0].Format != "" {
+			response["output_format"] = results[0].Format
+		}
+		if results[0].Width > 0 && results[0].Height > 0 {
+			response["size"] = strconv.Itoa(results[0].Width) + "x" + strconv.Itoa(results[0].Height)
+		}
+	}
 	if len(results) < request.Count {
 		response["partial"] = true
 		response["failed_count"] = request.Count - len(results)
@@ -610,6 +621,17 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 		result.Stream, err = strconv.ParseBool(c.DefaultPostForm("stream", "false"))
 		if err != nil {
 			return result, errors.New("stream must be a boolean")
+		}
+		var compression *int
+		if value := c.PostForm("output_compression"); value != "" {
+			number, err := strconv.Atoi(value)
+			if err != nil {
+				return result, errors.New("output_compression 须为 0–100 的整数")
+			}
+			compression = &number
+		}
+		if result.Output, err = service.ParseImageOutput(c.PostForm("output_format"), c.PostForm("background"), compression); err != nil {
+			return result, err
 		}
 		if value := c.PostForm("history_id"); value != "" {
 			id, err := strconv.ParseInt(value, 10, 64)
@@ -742,6 +764,15 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 		result.TurnID = &id
 	}
 	result.Stream, _ = body["stream"].(bool)
+	format, _ := body["output_format"].(string)
+	background, _ := body["background"].(string)
+	compression, err := jsonCompression(body["output_compression"])
+	if err != nil {
+		return result, err
+	}
+	if result.Output, err = service.ParseImageOutput(format, background, compression); err != nil {
+		return result, err
+	}
 	for _, key := range []string{"images", "image", "image_url"} {
 		for _, reference := range imageReferences(body[key]) {
 			image, err := decodeImage(c.Request.Context(), reference)
@@ -760,6 +791,20 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 	}
 	return validateImageRequest(c, result)
 }
+
+// jsonCompression reads output_compression from a decoded JSON body.
+func jsonCompression(raw any) (*int, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	value, ok := raw.(float64)
+	if !ok || float64(int(value)) != value {
+		return nil, errors.New("output_compression 须为 0–100 的整数")
+	}
+	number := int(value)
+	return &number, nil
+}
+
 func validateImageRequest(c *gin.Context, result service.ImageRequest) (service.ImageRequest, error) {
 	if strings.HasSuffix(c.Request.URL.Path, "/edits") && len(result.Images) == 0 {
 		return result, errors.New("image file or image_url is required")
@@ -1107,6 +1152,9 @@ func imageRequestFromMessages(messages []map[string]any, model string, body map[
 	}
 	size, _ := body["size"].(string)
 	quality, _ := body["quality"].(string)
+	format, _ := body["output_format"].(string)
+	background, _ := body["background"].(string)
+	compression, _ := jsonCompression(body["output_compression"])
 	if tools, ok := body["tools"].([]any); ok {
 		for _, raw := range tools {
 			tool, _ := raw.(map[string]any)
@@ -1119,6 +1167,15 @@ func imageRequestFromMessages(messages []map[string]any, model string, body map[
 			if quality == "" {
 				quality, _ = tool["quality"].(string)
 			}
+			if format == "" {
+				format, _ = tool["output_format"].(string)
+			}
+			if background == "" {
+				background, _ = tool["background"].(string)
+			}
+			if compression == nil {
+				compression, _ = jsonCompression(tool["output_compression"])
+			}
 			break
 		}
 	}
@@ -1128,7 +1185,10 @@ func imageRequestFromMessages(messages []map[string]any, model string, body map[
 	if selected, ok := body["_authorized_image"].(string); ok {
 		model = selected
 	}
-	return service.ImageRequest{Prompt: prompt.String(), Model: model, Count: count, Size: size, Quality: quality, ResponseFormat: "url", BaseURL: baseURL, Images: images, ImageNames: names, ImageMIMEs: mimeTypes}
+	// This path has no error return; an invalid output option falls back
+	// to the defaults rather than failing the conversation.
+	output, _ := service.ParseImageOutput(format, background, compression)
+	return service.ImageRequest{Prompt: prompt.String(), Model: model, Count: count, Size: size, Quality: quality, ResponseFormat: "url", Output: output, BaseURL: baseURL, Images: images, ImageNames: names, ImageMIMEs: mimeTypes}
 }
 func imageString(value any, fallback string) string {
 	text, _ := value.(string)

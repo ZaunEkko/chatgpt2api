@@ -53,6 +53,7 @@ type ImageRequest struct {
 	Size           string
 	Quality        string
 	ResponseFormat string
+	Output         chatgpt.ImageOutput
 	BaseURL        string
 	Stream         bool
 	HistoryID      *int64
@@ -72,6 +73,11 @@ type ImageResult struct {
 	B64           string
 	URL           string
 	RevisedPrompt string
+	// Format, Width and Height describe the bytes actually returned,
+	// which can differ from the request on the web route.
+	Format string
+	Width  int
+	Height int
 }
 type ImageError struct {
 	Err            error
@@ -335,7 +341,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
 		var image *chatgpt.CodexImage
-		image, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		image, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"), request.Output)
 		if err == nil {
 			data, reportedModel, reportedSize = image.Data, image.Model, image.Size
 			callLog.Add("Codex 图片生成完成", map[string]any{"position": index, "requested_model": toolModel, "upstream_model": reportedModel, "upstream_size": reportedSize})
@@ -343,6 +349,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	} else {
 		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": webModel})
+		if (request.Output.Format != "" && request.Output.Format != "png") || request.Output.Background == "transparent" {
+			// The web route cannot choose an encoding or background; say so
+			// instead of pretending, and report the real format below.
+			callLog.Add("网页线路不支持指定输出格式和背景，按上游原图返回", map[string]any{"position": index, "output_format": request.Output.Format, "background": request.Output.Background})
+		}
 		content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
 		for imageIndex, image := range request.Images {
 			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
@@ -390,7 +401,8 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		// Regenerating the image cannot fix a storage failure.
 		return ImageResult{}, false, imageErr
 	}
-	result := ImageResult{Index: index, B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt, UpstreamModel: reportedModel, UpstreamSize: reportedSize}
+	width, height := imagePixels(data)
+	result := ImageResult{Index: index, B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt, UpstreamModel: reportedModel, UpstreamSize: reportedSize, Format: ImageFormat(data), Width: width, Height: height}
 	callLog.Add("图片已保存", map[string]any{"position": index, "asset_id": stored.AssetID})
 	success = true
 	return result, false, nil

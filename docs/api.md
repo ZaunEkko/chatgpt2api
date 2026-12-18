@@ -21,7 +21,7 @@ echo
 curl -fsS "$BASE/v1/models" -H "Authorization: Bearer $API_KEY"
 ```
 
-`data` 中的 `id` 可作为请求的 `model`。图片条目标有 `"type":"image"`，音频条目标有 `"type":"audio"`。列表为空时，请检查号池和密钥授权。模型的名称由账号返回的目录和本服务的线路别名共同决定，不能据此确认远端实际执行的内部版本。
+`data` 中的 `id` 可作为请求的 `model`。图片条目标有 `"type":"image"` 和 `"output_modalities":["image"]`，对话条目标有 `"output_modalities":["text"]`，音频条目标有 `"type":"audio"`。通用客户端可按 `output_modalities` 区分生图模型。列表为空时，请检查号池和密钥授权。模型的名称由账号返回的目录和本服务的线路别名共同决定，不能据此确认远端实际执行的内部版本。
 
 网页聊天展示规范名称，如 `gpt-5.6-luna`，服务会按账号还原请求 ID。图片条目的 `route` 区分 `web` 和 `codex`。`gpt-image-2` 对应网页，`codex-gpt-image-2` 对应 Codex。旧的套餐前缀仍可用于限定账号。
 
@@ -50,6 +50,20 @@ curl -fsS "$BASE/v1/chat/completions" \
 curl -fsS "$BASE/v1/images/generations" \
   -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
   -d '{"prompt":"白底蓝墨水的山脉插画","n":1,"response_format":"url"}'
+```
+
+输出选项与官方 Images API 相同，生成和编辑都可使用：
+
+| 字段 | 取值 | 说明 |
+| --- | --- | --- |
+| `output_format` | `png`（默认）、`jpeg`、`webp`、`gif` | `jpg` 视同 `jpeg`。`gif` 能否返回动图取决于上游模型 |
+| `background` | `auto`、`transparent`、`opaque` | 透明背景需要 `png` 或 `webp`，与 `jpeg` 同时传入返回 400 |
+| `output_compression` | 0–100 的整数 | 只对 `jpeg`、`webp` 生效，其他格式忽略 |
+
+这些选项只在 Codex 线路生效。网页线路无法指定编码和背景，会返回上游原图，并在调用日志中注明。响应顶层的 `output_format` 和 `size` 读取自实际返回的第一张图，不是请求值，客户端应以它们为准。保存的文件按实际格式命名，例如 `.webp`、`.gif`。
+
+```json
+{"prompt":"扁平风格的金币图标","output_format":"webp","background":"transparent","output_compression":80,"response_format":"url"}
 ```
 
 生成和编辑结果会同步至相同密钥的创作记录，使用 `b64_json` 也会同步。一次请求保留一条记录。历史预览使用登录身份读取，临时链接过期不会影响原图。旧版本的 API 请求不会自动补录。

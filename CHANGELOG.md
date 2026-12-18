@@ -1,5 +1,13 @@
 # 更新记录
 
+## 1.0.0-beta.3 - 2026-12-18
+
++ [新增] 生图和改图 API 支持 output_format（png、jpeg、webp、gif）、background（auto、transparent、opaque）和 output_compression，Codex 线路原样传给上游，可生成透明背景图和 GIF 动图。
++ [新增] 创作台图片参数可选择格式和背景，选 JPEG 时自动取消透明背景。
++ [新增] 模型列表为生图模型标注 output_modalities: ["image"]，对话模型标注 ["text"]，通用客户端可自动识别生图模型。
++ [优化] 图片响应顶层返回实际的 output_format 和 size。网页线路无法指定格式和背景时如实返回原图格式，并写入调用日志。
++ [修复] 生成的图片按实际格式保存和命名，不再把 JPEG、WebP、GIF 一律存成 .png。图库可识别 GIF。
+
 ## 1.0.0-beta.2 - 2026-12-18
 
 + [修复] 兼容 Codex 图片接口返回的通用模型名称，避免 Cherry Studio 等客户端收到错误的 502 并重复生图。

@@ -16,7 +16,15 @@ export const ratios: [string, number, number][] = [
   ['16:9 (4K)', 3840, 2160],
   ['9:16 (4K)', 2160, 3840],
 ]
-export const initial = { quality: 'auto', width: 1024, height: 1024, count: 1, ratio: '1:1' }
+export const initial = {
+  quality: 'auto',
+  width: 1024,
+  height: 1024,
+  count: 1,
+  ratio: '1:1',
+  format: 'png',
+  background: 'auto',
+}
 export type Params = typeof initial
 export function Parameters({ value: v, set }: { value: Params; set: (p: Params) => void }) {
   const pick = (patch: Partial<Params>) => set({ ...v, ...patch })
@@ -29,6 +37,7 @@ export function Parameters({ value: v, set }: { value: Params; set: (p: Params) 
         <>
           <SlidersHorizontal />
           {v.ratio === 'custom' ? v.width + '×' + v.height : v.ratio} · {v.count} 张
+          {v.format && v.format !== 'png' ? ' · ' + v.format.toUpperCase() : ''}
         </>
       }
     >
@@ -50,6 +59,36 @@ export function Parameters({ value: v, set }: { value: Params; set: (p: Params) 
               ['high', '高'],
             ]}
             onChange={(quality) => pick({ quality })}
+          />
+        </div>
+        <div className="row between">
+          格式
+          <Tabs
+            value={v.format || 'png'}
+            items={[
+              ['png', 'PNG'],
+              ['jpeg', 'JPEG'],
+              ['webp', 'WebP'],
+              ['gif', 'GIF'],
+            ]}
+            onChange={(format) =>
+              // JPEG has no alpha channel, so a transparent background falls back to auto.
+              pick({ format, background: format === 'jpeg' && v.background === 'transparent' ? 'auto' : v.background })
+            }
+          />
+        </div>
+        <div className="row between">
+          背景
+          <Tabs
+            value={v.background || 'auto'}
+            items={[
+              ['auto', '自动'],
+              ['transparent', '透明'],
+              ['opaque', '不透明'],
+            ]}
+            onChange={(background) =>
+              pick({ background, format: background === 'transparent' && v.format === 'jpeg' ? 'png' : v.format })
+            }
           />
         </div>
         <div className="row between">

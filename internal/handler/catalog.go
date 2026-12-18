@@ -50,12 +50,18 @@ func (h *CatalogHandler) list(c *gin.Context) {
 			continue
 		}
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
+		// output_modalities is the field OpenAI-compatible clients read to
+		// tell image models from chat models; type stays for older clients.
 		if scope == "audio" {
 			item["type"] = "audio"
 		}
 		if scope == "image" {
 			item["type"] = "image"
 			item["route"] = service.ImageRoute(id)
+			item["output_modalities"] = []string{"image"}
+		}
+		if scope == "chat" {
+			item["output_modalities"] = []string{"text"}
 		}
 		if id == defaultImage || id == defaultText {
 			item["default"] = true

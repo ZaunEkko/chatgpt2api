@@ -6,7 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"image/png"
+	"image"
 	"io"
 	stdhttp "net/http"
 	"slices"
@@ -25,15 +25,40 @@ func IsNativeImageVariant(model string) bool { return slices.Contains(NativeImag
 
 var ErrImageModelMismatch = errors.New("上游返回了其他图片模型，已停止重试，请检查所选模型。")
 
+// ImageOutput carries the optional Images API output fields. The zero
+// value keeps the previous behavior: PNG, upstream default background.
+type ImageOutput struct {
+	Format      string // png, jpeg, webp or gif; empty means png
+	Compression *int   // 0-100, sent only with jpeg or webp
+	Background  string // auto, transparent or opaque; empty leaves it to upstream
+}
+
+// Apply writes the output fields into an Images request or an
+// image_generation tool definition.
+func (o ImageOutput) Apply(target map[string]any) {
+	format := o.Format
+	if format == "" {
+		format = "png"
+	}
+	target["output_format"] = format
+	if o.Compression != nil && (format == "jpeg" || format == "webp") {
+		target["output_compression"] = *o.Compression
+	}
+	if o.Background != "" {
+		target["background"] = o.Background
+	}
+}
+
 type CodexImage struct {
 	Data  []byte
 	Model string
 	Size  string
 }
 
-func nativeImageRequest(base, prompt, model string, images []string, size, quality string) (string, []byte, error) {
+func nativeImageRequest(base, prompt, model string, images []string, size, quality string, output ImageOutput) (string, []byte, error) {
 	path := "/images/generations"
-	payload := map[string]any{"model": model, "prompt": prompt, "output_format": "png"}
+	payload := map[string]any{"model": model, "prompt": prompt}
+	output.Apply(payload)
 	if size != "" {
 		payload["size"] = size
 	}
@@ -65,8 +90,8 @@ func nativeImageRequest(base, prompt, model string, images []string, size, quali
 
 // Responses can choose its own tool model. An explicit variant must never
 // silently retry through that bridge.
-func (c *CodexAPI) nativeImage(ctx context.Context, prompt, model string, images []string, size, quality string) (*CodexImage, error) {
-	endpoint, body, err := nativeImageRequest(c.baseurl, prompt, model, images, size, quality)
+func (c *CodexAPI) nativeImage(ctx context.Context, prompt, model string, images []string, size, quality string, output ImageOutput) (*CodexImage, error) {
+	endpoint, body, err := nativeImageRequest(c.baseurl, prompt, model, images, size, quality, output)
 	if err != nil {
 		return nil, err
 	}
@@ -119,8 +144,10 @@ func readNativeImage(body io.Reader, wanted string) (*CodexImage, error) {
 	if (!family && !matches(response.Model)) || !matches(item.Model) {
 		return nil, ErrImageModelMismatch
 	}
-	if _, err := png.DecodeConfig(bytes.NewReader(item.Image)); err != nil {
-		return nil, errors.New("Codex 图片接口没有返回有效的 PNG 图片")
+	// The requested output_format decides the encoding, so accept any
+	// format the decoders registered in convert.go understand.
+	if _, _, err := image.DecodeConfig(bytes.NewReader(item.Image)); err != nil {
+		return nil, errors.New("Codex 图片接口没有返回有效的图片")
 	}
 	model := item.Model
 	if model == "" {
