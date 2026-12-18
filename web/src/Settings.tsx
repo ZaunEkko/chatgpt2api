@@ -88,6 +88,7 @@ const hint: Record<string, string> = {
   base_url: '生成结果的地址前缀，例如 https://example.com',
   global_system_prompt: '作为系统指令添加到每次对话前。',
   image_account_retries: '不适用于内容违规。0 表示不重试。',
+  image_account_concurrency: '每个上游账号同时生成的图片数，默认 3，填 0 按 1 计算。网页与 API 共用，实际并发还受密钥和上游限制。',
 }
 const options: Record<string, [string, string][]> = {
   'image_storage.mode': [

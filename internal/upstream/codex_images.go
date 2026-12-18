@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"io"
 	stdhttp "net/http"
 	"slices"
@@ -21,6 +22,14 @@ func NativeImageVariants() []string {
 }
 
 func IsNativeImageVariant(model string) bool { return slices.Contains(NativeImageVariants(), model) }
+
+var ErrImageModelMismatch = errors.New("上游返回了其他图片模型，已停止重试，请检查所选模型。")
+
+type CodexImage struct {
+	Data  []byte
+	Model string
+	Size  string
+}
 
 func nativeImageRequest(base, prompt, model string, images []string, size, quality string) (string, []byte, error) {
 	path := "/images/generations"
@@ -56,7 +65,7 @@ func nativeImageRequest(base, prompt, model string, images []string, size, quali
 
 // Responses can choose its own tool model. An explicit variant must never
 // silently retry through that bridge.
-func (c *CodexAPI) nativeImage(ctx context.Context, prompt, model string, images []string, size, quality string) ([]byte, error) {
+func (c *CodexAPI) nativeImage(ctx context.Context, prompt, model string, images []string, size, quality string) (*CodexImage, error) {
 	endpoint, body, err := nativeImageRequest(c.baseurl, prompt, model, images, size, quality)
 	if err != nil {
 		return nil, err
@@ -85,9 +94,10 @@ func (c *CodexAPI) nativeImage(ctx context.Context, prompt, model string, images
 	return readNativeImage(res.Body, model)
 }
 
-func readNativeImage(body io.Reader, wanted string) ([]byte, error) {
+func readNativeImage(body io.Reader, wanted string) (*CodexImage, error) {
 	var response struct {
 		Model string `json:"model"`
+		Size  string `json:"size"`
 		Data  []struct {
 			Model string `json:"model"`
 			Image []byte `json:"b64_json"`
@@ -99,12 +109,22 @@ func readNativeImage(body io.Reader, wanted string) ([]byte, error) {
 	if len(response.Data) == 0 || len(response.Data[0].Image) == 0 {
 		return nil, errors.New("Codex 图片接口没有返回图片")
 	}
-	model := response.Data[0].Model
+	item := response.Data[0]
+	// The native endpoint can report only its Codex family at the top
+	// level. Never let that override a conflicting per-image variant.
+	family := response.Model == "gpt-image-2-codex" && IsNativeImageVariant(wanted)
+	matches := func(model string) bool {
+		return model == "" || model == wanted || strings.HasPrefix(model, wanted+"-")
+	}
+	if (!family && !matches(response.Model)) || !matches(item.Model) {
+		return nil, ErrImageModelMismatch
+	}
+	if _, err := png.DecodeConfig(bytes.NewReader(item.Image)); err != nil {
+		return nil, errors.New("Codex 图片接口没有返回有效的 PNG 图片")
+	}
+	model := item.Model
 	if model == "" {
 		model = response.Model
 	}
-	if model != "" && model != wanted && !strings.HasPrefix(model, wanted+"-") {
-		return nil, errors.New("返回的生图模型与请求的版本不一致")
-	}
-	return response.Data[0].Image, nil
+	return &CodexImage{Data: item.Image, Model: model, Size: response.Size}, nil
 }

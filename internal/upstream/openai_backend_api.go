@@ -204,7 +204,14 @@ func (u *OpenAIBackendAPI) startConversationWithMessage(ctx context.Context, mes
 			userID, _ = message["id"].(string)
 		}
 	}
-	return finishHandoff(ctx, id, userID, u.Conversation, delta)
+	var prefix string
+	var partial *partialHandoff
+	if errors.As(streamErr, &partial) {
+		prefix = partial.text
+	} else {
+		mid = ""
+	}
+	return finishHandoff(ctx, id, userID, mid, prefix, u.Conversation, delta)
 }
 
 // prepareConversation 在发起对话前换取 conduit token。

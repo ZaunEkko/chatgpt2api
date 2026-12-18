@@ -1002,6 +1002,54 @@ audio {
 .markdown {
   overflow: auto;
 }
+.waiting {
+  color: var(--mute);
+  font-variant-numeric: tabular-nums;
+  min-height: 28px;
+}
+.pulse,
+.streaming > :last-child::after {
+  content: '';
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ink);
+  animation: pulse 1.3s ease-in-out infinite;
+}
+.streaming > :last-child::after {
+  margin-inline-start: 5px;
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
+}
+.batch-summary {
+  color: var(--mute);
+  font-size: 13px;
+  padding: 4px 6px;
+  border-top: 1px solid var(--line);
+}
+.batch-summary button {
+  color: var(--accent);
+}
+.batch-review p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.batch-review > .row {
+  justify-content: flex-end;
+}
+.shot-label {
+  display: block;
+  max-width: 36ch;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 6px;
+}
 .media {
   display: flex;
   flex-wrap: wrap;

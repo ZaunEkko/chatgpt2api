@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   SlidersHorizontal,
   SquarePen,
@@ -22,12 +22,14 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { api, request, respond, copy, report, asData, sleep, notice, type Session } from './api'
 import { studioAsset, settingsKey, preferred, imageLabel, type Model } from './models'
-import { Icon, Select, Tabs, Preview } from './ui'
+import { Icon, Select, Tabs, Preview, Modal } from './ui'
+import { imagePlan, imagePayload, type Batch } from './imagePlan'
 import { Parameters, RecordAudio, initial, type Params } from './Composer'
 import brand from '../brand.png'
 type Mode = 'chat' | 'image' | 'speech' | 'transcription'
 type Ref = { name: string; url: string }
 type Turn = {
+  batch?: Batch
   model: string
   prompt: string
   references: Ref[]
@@ -47,12 +49,13 @@ type Part = {
   index?: number
   format?: string
 }
-type Message = { role: string; content: string | Part[]; image_turn?: Turn }
+type Message = { role: string; content: string | Part[]; image_turn?: Turn; interrupted?: boolean }
 type Row = { id: number; type: Mode; title: string; model?: string }
 type Entry = Row & { messages: Message[] }
 type Task = { id: number; status: string; error?: string; results: { url: string; position: number }[] }
 type Usage = {
   used: number
+  reserved?: number
   daily_images: number
   chats: number
   daily_chats: number
@@ -96,6 +99,22 @@ function taskParts(task: Task, n: number): Part[] {
     }
   })
 }
+function Waiting({ label }: { label: string }) {
+  const [seconds, elapsed] = useState(0)
+  useEffect(() => {
+    const start = Date.now()
+    const timer = window.setInterval(() => elapsed(Math.floor((Date.now() - start) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return (
+    <div className="waiting row">
+      <span aria-hidden="true" className="pulse" />
+      <span role="status">{label}</span>
+      {seconds > 0 && <span aria-hidden="true">· {seconds} 秒</span>}
+    </div>
+  )
+}
+
 export default function Studio({ user }: { user: Session }) {
   const admin = user.role === 'admin',
     subject = user.role + ':' + user.subjectId
@@ -115,6 +134,9 @@ export default function Studio({ user }: { user: Session }) {
     [voice, speak] = useState('cove'),
     [format, encode] = useState('mp3')
   const [busy, lock] = useState(false),
+    [whole, setWhole] = useState(false),
+    [stage, setStage] = useState(''),
+    [review, showReview] = useState(false),
     [side, toggle] = useState(false),
     [preview, zoom] = useState<{ images: string[]; start: number }>()
   const scroll = useRef<HTMLDivElement>(null),
@@ -128,6 +150,13 @@ export default function Studio({ user }: { user: Session }) {
   const audioMode = mode === 'speech' || mode === 'transcription',
     trans = mode === 'transcription',
     isImage = mode === 'image'
+  const plan = useMemo(() => (isImage ? imagePlan(input) : {}), [isImage, input])
+  const batch = whole ? undefined : plan.batch
+  const mismatch = batch && batch.items.length !== params.count
+  const available =
+    !admin && usage?.daily_images
+      ? Math.max(0, usage.daily_images - usage.used - (usage.reserved || 0))
+      : undefined
   const options = (type: Mode, all = catalog) =>
     all.filter((m) =>
       type === 'chat'
@@ -247,6 +276,7 @@ export default function Studio({ user }: { user: Session }) {
   }
   async function select(row?: Row) {
     if (busy) return
+    setWhole(false)
     selection.current++
     current.current = row?.id
     toggle(false)
@@ -300,23 +330,26 @@ export default function Studio({ user }: { user: Session }) {
   }
   function reuse(turn: Turn) {
     change('image')
+    setWhole(!turn.batch && !!imagePlan(turn.prompt).batch)
     if (options('image').some((m) => m.id === turn.model)) choose(turn.model)
     write(turn.prompt)
     images(turn.references || [])
     set({ ...initial, ...turn.settings })
   }
-  async function generate(turn: Turn, n: number) {
+  async function generate(turn: Turn, retryIndex?: number) {
     const { ratio, width, height, quality } = turn.settings
     const body = {
       model: turn.model,
-      prompt: turn.prompt,
+      ...imagePayload(turn.prompt, turn.settings.count, turn.batch, retryIndex),
       size: ratio === 'auto' ? 'auto' : width + 'x' + height,
       quality,
-      n,
     }
     if (!turn.references.length) return api<Task>('/api/tasks/image-generation', body)
     const form = new FormData()
-    Object.entries(body).forEach(([k, v]) => form.append(k, String(v)))
+    for (const [key, value] of Object.entries(body)) {
+      if (Array.isArray(value)) value.forEach((item) => form.append(key, item))
+      else form.append(key, String(value))
+    }
     for (const ref of turn.references) {
       const r = await fetch(studioAsset(ref.url))
       if (!r.ok) throw Error('无法读取参考图')
@@ -328,7 +361,7 @@ export default function Studio({ user }: { user: Session }) {
     if (!entry || busy) return
     lock(true)
     try {
-      const task = await generate(turn, 1)
+      const task = await generate(turn, p.index ?? 1)
       const next = {
         ...entry,
         messages: entry.messages.map((m, j) =>
@@ -354,12 +387,30 @@ export default function Studio({ user }: { user: Session }) {
     choices.some((m) => m.id === model) &&
     (trans ? !!audio : !!input.trim() || (!isImage && refs.length > 0)) &&
     (!isImage || params.ratio === 'auto' || (params.width > 0 && params.height > 0))
-  async function send() {
+  async function send(confirmed = false) {
     if (!enabled) return
+    if (isImage && !whole && plan.error) {
+      notice(plan.error)
+      return
+    }
+    if (mismatch && !confirmed) {
+      showReview(true)
+      updateBudget().catch(report)
+      return
+    }
+    const count = batch?.items.length ?? params.count
+    if (isImage && available !== undefined && count > available) {
+      notice('本次需要 ' + count + ' 张额度，当前可用 ' + available + ' 张。请减少数量或修改描述。')
+      updateBudget().catch(report)
+      return
+    }
+    showReview(false)
     selection.current++
     lock(true)
+    setStage(isImage ? '正在提交图片任务' : trans ? '正在转写' : audioMode ? '正在合成语音' : '正在发送')
     follow.current = true
     let base: Entry | undefined
+    let result = ''
     let submitted = false
     const prompt = trans ? audio!.name : input.trim()
     const content: Message['content'] = trans
@@ -391,11 +442,13 @@ export default function Studio({ user }: { user: Session }) {
       write('')
       images([])
       if (isImage) {
-        const turn = { model, prompt, references: refs, settings: params }
-        const task = await generate(turn, params.count)
-        const record = reply({ role: 'assistant', content: taskParts(task, params.count), image_turn: turn })
-        await save(record)
+        const turn = { model, prompt, batch, references: refs, settings: { ...params, count } }
+        const task = await generate(turn)
         submitted = true
+        setWhole(false)
+        const record = reply({ role: 'assistant', content: taskParts(task, count), image_turn: turn })
+        await save(record)
+        updateBudget().catch(report)
         const done = await poll(record)
         if (done && parts(done.messages.at(-1)!).some(photo)) remember('image', model)
       } else if (trans) {
@@ -419,7 +472,6 @@ export default function Studio({ user }: { user: Session }) {
           }),
         )
       } else {
-        let result = ''
         const answer = () => reply({ role: 'assistant', content: result })
         const context: Message[] = []
         const previous = entry?.messages || []
@@ -430,6 +482,7 @@ export default function Studio({ user }: { user: Session }) {
             a.role !== 'user' ||
             b.role !== 'assistant' ||
             b.image_turn ||
+            b.interrupted ||
             !text(a) ||
             typeof b.content !== 'string' ||
             !b.content.trim() ||
@@ -447,18 +500,26 @@ export default function Studio({ user }: { user: Session }) {
             ...(search && { tools: [{ type: 'web_search' }] }),
           },
           (d) => {
+            if (!d) return
+            if (!result) setStage('正在回复')
             result += d
             display(answer())
           },
+          setStage,
         )
         if (!result.trim()) throw Error('没有收到模型回复，请重试或切换模型。')
+        setStage('')
+        submitted = true
         await save(answer())
         remember('chat', model)
       }
     } catch (e) {
       const err = (e as Error).message
       if (submitted || !base) notice(err)
-      else {
+      else if (result) {
+        await save(reply({ role: 'assistant', content: result, interrupted: true })).catch(report)
+        notice(err)
+      } else {
         if (!trans) {
           write(prompt)
           images(refs)
@@ -466,6 +527,7 @@ export default function Studio({ user }: { user: Session }) {
         await save(reply({ role: 'assistant', content: '请求未完成：' + err })).catch(report)
       }
     } finally {
+      setStage('')
       lock(false)
       updateBudget().catch(report)
     }
@@ -477,9 +539,7 @@ export default function Studio({ user }: { user: Session }) {
         ? usage.quota
         : undefined
       : isImage
-        ? usage.daily_images
-          ? usage.daily_images - usage.used
-          : undefined
+        ? available
         : audioMode
           ? usage.daily_audio
             ? usage.daily_audio - usage.audio
@@ -560,6 +620,7 @@ export default function Studio({ user }: { user: Session }) {
                       <div className="row wrap">
                         <small>
                           {turn.source} {turn.model} · {turn.settings.ratio} · {turn.settings.count} 张{' '}
+                          {turn.batch ? ' · 逐张生成' : ''}
                           {parts(m).some((p) => p.status === 'error')
                             ? ' · ' + parts(m).filter((p) => p.status === 'error').length + ' 张失败'
                             : ''}
@@ -576,7 +637,13 @@ export default function Studio({ user }: { user: Session }) {
                       ) : content.startsWith('ChatGPT SSE completed without assistant text:') ? (
                         <p>这次对话在收到回复前中断，请重新发送。</p>
                       ) : (
-                        <div className="markdown" dangerouslySetInnerHTML={{ __html: render(content) }} />
+                        <div
+                          className={
+                            'markdown' +
+                            (stage === '正在回复' && i === entry.messages.length - 1 ? ' streaming' : '')
+                          }
+                          dangerouslySetInnerHTML={{ __html: render(content) }}
+                        />
                       ))}
                     {parts(m).length > 0 && (
                       <div className="media">
@@ -585,6 +652,11 @@ export default function Studio({ user }: { user: Session }) {
                           if (url)
                             return (
                               <div key={j} className="result">
+                                {turn?.batch && (
+                                  <small className="shot-label">
+                                    第 {p.index} 张 · {turn.batch.items[(p.index ?? j + 1) - 1]}
+                                  </small>
+                                )}
                                 <button
                                   className="image"
                                   onClick={() => zoom({ images: pics, start: pics.indexOf(url) })}
@@ -620,6 +692,11 @@ export default function Studio({ user }: { user: Session }) {
                           if (p.type === 'image_task')
                             return (
                               <div className="pending" key={j}>
+                                {turn?.batch && (
+                                  <small className="shot-label">
+                                    第 {p.index} 张 · {turn.batch.items[(p.index ?? j + 1) - 1]}
+                                  </small>
+                                )}
                                 {running(p) ? (
                                   <>
                                     <RefreshCw className="spin" />第 {p.index} 张 · 生成中
@@ -656,20 +733,18 @@ export default function Studio({ user }: { user: Session }) {
                         })}
                       </div>
                     )}
-                    {m.role === 'assistant' && content && (
-                      <Icon label="复制" onClick={() => copy(content)}>
-                        <Copy />
-                      </Icon>
-                    )}
+                    {m.interrupted && <small>回复中断，以上为已收到的内容。</small>}
+                    {m.role === 'assistant' &&
+                      content &&
+                      !(stage === '正在回复' && i === entry.messages.length - 1) && (
+                        <Icon label="复制" onClick={() => copy(content)}>
+                          <Copy />
+                        </Icon>
+                      )}
                   </div>
                 )
               })}
-              {busy && entry.messages.at(-1)?.role === 'user' && (
-                <div className="row">
-                  <RefreshCw className="spin" />
-                  正在处理…
-                </div>
-              )}
+              {busy && stage && entry.messages.at(-1)?.role === 'user' && <Waiting label={stage} />}
             </div>
           </div>
         ) : (
@@ -686,7 +761,7 @@ export default function Studio({ user }: { user: Session }) {
               ) : audioMode ? (
                 '合成和转写共用语音次数，账号未提供单独的语音余额。'
               ) : isImage ? (
-                '输入描述，或添加参考图片继续创作。'
+                '输入一段描述生成多张，或用“第一张：… 第二张：…”逐张描述。'
               ) : (
                 '直接提问，或添加图片、开启联网搜索。'
               )}
@@ -712,7 +787,10 @@ export default function Studio({ user }: { user: Session }) {
             <textarea
               placeholder={prompts[mode]}
               value={input}
-              onChange={(e) => write(e.target.value)}
+              onChange={(e) => {
+                write(e.target.value)
+                if (!e.target.value) setWhole(false)
+              }}
               onKeyDown={(e) => {
                 if (!e.nativeEvent.isComposing && e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
@@ -726,6 +804,26 @@ export default function Studio({ user }: { user: Session }) {
                 }
               }}
             />
+          )}
+          {isImage && (plan.batch || plan.error) && (
+            <div className="batch-summary row wrap">
+              <span className="grow" role="status">
+                {whole
+                  ? '整段描述 · 生成 ' + params.count + ' 张'
+                  : plan.error ||
+                    (mismatch
+                      ? '描述了 ' + batch!.items.length + ' 张，已选 ' + params.count + ' 张，发送前请确认'
+                      : '逐张生成 ' + params.count + ' 张 · 按成功张数扣额')}
+              </span>
+              {batch && (
+                <button className="plain" onClick={() => showReview(true)}>
+                  查看分组
+                </button>
+              )}
+              <button className="plain" onClick={() => setWhole(!whole)}>
+                {whole ? '逐张识别' : '整段使用'}
+              </button>
+            </div>
           )}
           <div className="toolbar row wrap">
             <input
@@ -852,7 +950,7 @@ export default function Studio({ user }: { user: Session }) {
             )}
             <button
               className="send primary"
-              title={trans ? '开始转写' : '发送'}
+              title={trans ? '开始转写' : mismatch ? '确认生成数量' : '发送'}
               disabled={!enabled}
               onClick={() => send().catch(report)}
             >
@@ -861,6 +959,48 @@ export default function Studio({ user }: { user: Session }) {
           </div>
         </div>
       </div>
+      {review && batch && (
+        <Modal title={mismatch ? '确认生成数量' : '逐张描述'} onClose={() => showReview(false)}>
+          <div className="batch-review stack">
+            {mismatch && (
+              <p>
+                参数选了 {params.count} 张，提示词里有 {batch.items.length} 张。确认后仅本次按描述数量生成。
+              </p>
+            )}
+            {batch.common && (
+              <div>
+                <small>共同要求</small>
+                <p>{batch.common}</p>
+              </div>
+            )}
+            {batch.items.map((item, index) => (
+              <div key={index}>
+                <small>第 {index + 1} 张</small>
+                <p>{item}</p>
+              </div>
+            ))}
+            <p>
+              本次预留 {batch.items.length} 张，失败不扣额度。
+              {available !== undefined ? '当前可用 ' + available + ' 张。' : ''}
+            </p>
+            {available !== undefined && available < batch.items.length && (
+              <p className="danger">额度不足，请返回修改描述。</p>
+            )}
+            <div className="row wrap">
+              <button type="button" onClick={() => showReview(false)}>
+                返回修改
+              </button>
+              <button
+                className="primary"
+                disabled={!enabled || (available !== undefined && available < batch.items.length)}
+                onClick={() => send(true).catch(report)}
+              >
+                按描述生成 {batch.items.length} 张
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
       {preview && <Preview {...preview} close={() => zoom(undefined)} />}
     </div>
   )

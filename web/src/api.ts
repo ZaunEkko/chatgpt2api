@@ -64,7 +64,7 @@ export async function api<T = Record<string, any>>(
 ): Promise<T> {
   return (await request(path, body, method)).json()
 }
-export async function respond(body: unknown, delta: (v: string) => void) {
+export async function respond(body: unknown, delta: (v: string) => void, stage: (value: string) => void) {
   const res = await request('/api/studio/responses', body)
   if (!res.body) throw new Error('没有收到模型回复')
   const reader = res.body
@@ -74,10 +74,13 @@ export async function respond(body: unknown, delta: (v: string) => void) {
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done || value.data === '[DONE]') break
+      if (done || value.data === '[DONE]') throw new Error('回复中断，未收到完成信号。')
       const e = JSON.parse(value.data)
       if (e.error) throw new Error(e.error.message || '对话中断')
+      if (e.type === 'response.created') stage('正在思考')
+      if (e.type === 'response.web_search_call.in_progress') stage('正在联网搜索')
       if (e.type === 'response.output_text.delta') delta(e.delta)
+      if (e.type === 'response.completed') return
     }
   } finally {
     await reader.cancel().catch(() => {})

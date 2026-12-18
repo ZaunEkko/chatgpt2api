@@ -85,6 +85,9 @@ func TestParseImageRequestValidation(t *testing.T) {
 		{"prompt", "/v1/images/generations", map[string]any{}},
 		{"count", "/v1/images/generations", map[string]any{"prompt": "draw", "n": 11}},
 		{"fraction", "/v1/images/generations", map[string]any{"prompt": "draw", "n": 1.5}},
+		{"no implicit batch", "/v1/images/generations", map[string]any{"prompts": []string{"a", "b"}}},
+		{"no padding", "/v1/images/generations", map[string]any{"n": 3, "prompts": []string{"a", "b"}}},
+		{"no blank items", "/v1/images/generations", map[string]any{"n": 2, "prompts": []string{"a", " "}}},
 		{"edit image", "/v1/images/edits", map[string]any{"prompt": "edit"}},
 		{"invalid image", "/v1/images/edits", map[string]any{"prompt": "edit", "image": image + "!"}},
 	} {
@@ -93,6 +96,31 @@ func TestParseImageRequestValidation(t *testing.T) {
 				t.Fatal("expected error")
 			}
 		})
+	}
+}
+
+func TestPerImageDescriptions(t *testing.T) {
+	req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"n": 2, "prompts": []string{"cat", "dog"}})
+	if err != nil || req.PromptFor(0) != "cat" || req.PromptFor(1) != "dog" {
+		t.Fatal(err, req.Prompts)
+	}
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	writer.WriteField("prompt", "ink")
+	writer.WriteField("n", "2")
+	writer.WriteField("prompts", "cat")
+	writer.WriteField("prompts", "dog")
+	part, err := writer.CreateFormFile("image", "ref.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part.Write([]byte("reference"))
+	writer.Close()
+	c := testContext(httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf))
+	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
+	req, err = parseImageRequest(c, allowParsedModel)
+	if err != nil || req.PromptFor(0) != "ink\ncat" || req.PromptFor(1) != "ink\ndog" || len(req.Images) != 1 {
+		t.Fatal("edits must share style and reference, not subjects", err)
 	}
 }
 

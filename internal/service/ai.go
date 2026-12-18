@@ -28,15 +28,16 @@ import (
 )
 
 type AIService struct {
-	gate     imageGate
-	accounts *AccountService
-	catalog  *CatalogService
-	images   *ImageService
-	logs     *LogService
-	proxy    *ProxyService
-	config   *config.Config
-	cacheMu  sync.Mutex
-	cache    map[string]cachedProtocol
+	gate        imageGate
+	codexLimits imageCooldowns
+	accounts    *AccountService
+	catalog     *CatalogService
+	images      *ImageService
+	logs        *LogService
+	proxy       *ProxyService
+	config      *config.Config
+	cacheMu     sync.Mutex
+	cache       map[string]cachedProtocol
 }
 type cachedProtocol struct {
 	Value     json.RawMessage
@@ -46,6 +47,7 @@ type cachedProtocol struct {
 type ImageRequest struct {
 	ticket         *imageTicket
 	Prompt         string
+	Prompts        []string
 	Model          string
 	Count          int
 	Size           string
@@ -64,6 +66,8 @@ type ImageRequest struct {
 }
 type ImageResult struct {
 	Index         int
+	UpstreamModel string
+	UpstreamSize  string
 	AssetID       string
 	B64           string
 	URL           string
@@ -71,6 +75,7 @@ type ImageResult struct {
 }
 type ImageError struct {
 	Err            error
+	RetryAfter     int
 	Status         int
 	Type           string
 	Code           string
@@ -289,6 +294,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	if err != nil {
 		return ImageResult{}, false, err
 	}
+	if !slices.Contains(routes, "web") {
+		if limited := s.codexLimits.exclude(eligible, time.Now()); limited != nil {
+			return ImageResult{}, false, limited
+		}
+	}
 	token, err := s.accounts.imageToken(ctx, routes, plans, eligible)
 	if err != nil {
 		return ImageResult{}, false, newImageError(err)
@@ -316,6 +326,7 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	callLog.Update(map[string]any{"account_email": email})
 	callLog.Add("已选择上游账号", map[string]any{"account_email": email, "position": index})
 	var data []byte
+	var reportedModel, reportedSize string
 	conversationID := ""
 	if codex {
 		encoded := make([]string, 0, len(request.Images))
@@ -323,9 +334,11 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
-		data, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
+		var image *chatgpt.CodexImage
+		image, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"))
 		if err == nil {
-			callLog.Add("Codex 图片生成完成", map[string]any{"position": index})
+			data, reportedModel, reportedSize = image.Data, image.Model, image.Size
+			callLog.Add("Codex 图片生成完成", map[string]any{"position": index, "requested_model": toolModel, "upstream_model": reportedModel, "upstream_size": reportedSize})
 		}
 	} else {
 		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
@@ -364,6 +377,9 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	}
 	if err != nil {
 		imageErr := newImageError(err)
+		if codex && imageErr.Code == "upstream_rate_limit" {
+			s.codexLimits.mark(account.ID, time.Now().Add(time.Duration(imageErr.RetryAfter)*time.Second))
+		}
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, imageRetryable(imageErr), imageErr
 	}
@@ -371,9 +387,10 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	if err != nil {
 		imageErr := newImageError(err)
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
-		return ImageResult{}, true, imageErr
+		// Regenerating the image cannot fix a storage failure.
+		return ImageResult{}, false, imageErr
 	}
-	result := ImageResult{Index: index, B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt}
+	result := ImageResult{Index: index, B64: base64.StdEncoding.EncodeToString(data), URL: stored.URL, AssetID: stored.AssetID, RevisedPrompt: request.Prompt, UpstreamModel: reportedModel, UpstreamSize: reportedSize}
 	callLog.Add("图片已保存", map[string]any{"position": index, "asset_id": stored.AssetID})
 	success = true
 	return result, false, nil
@@ -403,8 +420,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
-	if request.Count < 1 || request.Count > 10 {
-		err := errors.New("n must be between 1 and 10")
+	if err := request.ValidatePrompts(); err != nil {
 		callLog.Save("调用失败", "failed", map[string]any{"error": err.Error()})
 		return nil, err
 	}
@@ -429,12 +445,14 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		go func(index int) {
 			defer wait.Done()
 			defer func() { <-slots }()
+			single := request
+			single.Prompt, single.Prompts = request.PromptFor(index), nil
 			if ctx.Err() != nil {
 				errs <- ctx.Err()
 				return
 			}
 			for attempt := 0; ; attempt++ {
-				result, retryable, err := s.generateImage(ctx, request, callLog, index)
+				result, retryable, err := s.generateImage(ctx, single, callLog, index)
 				if err == nil {
 					results[index] = result
 					return
@@ -484,6 +502,12 @@ func newImageError(err error) *ImageError {
 	}
 	// 上游 prepare 接口对会话准备参数返回 400/422 时与账号无关，换号重试没有意义。
 	var upstreamErr *chatgpt.UpstreamHTTPError
+	if errors.Is(err, chatgpt.ErrImageModelMismatch) {
+		return &ImageError{Err: err, Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: "image_model_mismatch"}
+	}
+	if errors.As(err, &upstreamErr) && upstreamErr.StatusCode == http.StatusTooManyRequests {
+		return upstreamImageLimit(imageRetryDelay(upstreamErr, time.Now()))
+	}
 	if errors.As(err, &upstreamErr) && upstreamErr.Context == "/backend-api/f/conversation/prepare" && (upstreamErr.StatusCode == http.StatusBadRequest || upstreamErr.StatusCode == http.StatusUnprocessableEntity) {
 		return &ImageError{Err: err, Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: "upstream_prepare_rejected"}
 	}
@@ -499,7 +523,7 @@ func newImageError(err error) *ImageError {
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected"
+	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "image_model_mismatch"
 }
 
 func imageValue(values []string, index int, fallback string) string {

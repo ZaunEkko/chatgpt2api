@@ -44,6 +44,8 @@ curl -fsS "$BASE/v1/chat/completions" \
 
 生成时省略 `model` 会从当前密钥可用的生图模型中选择。指定线路时，请完整复制模型列表中的 ID。支持 `n` 为 1 到 10 的整数。默认返回 `b64_json`，改为 `url` 后会收到临时链接及 `asset_id`。
 
+对于 Codex 原生图片请求，`data[].upstream_model` 和 `data[].upstream_size` 分别记录上游回报的模型和尺寸，缺失时省略。上游可能只返回通用名称 `gpt-image-2-codex`，此时无法确认具体版本。请求不会自动换用其他模型；明确返回其他版本时停止重试。
+
 ```bash
 curl -fsS "$BASE/v1/images/generations" \
   -H "Authorization: Bearer $API_KEY" -H 'Content-Type: application/json' \
@@ -51,6 +53,14 @@ curl -fsS "$BASE/v1/images/generations" \
 ```
 
 生成和编辑结果会同步至相同密钥的创作记录，使用 `b64_json` 也会同步。一次请求保留一条记录。历史预览使用登录身份读取，临时链接过期不会影响原图。旧版本的 API 请求不会自动补录。
+
+逐张生成时，`prompts` 数组里的每一项对应一张图，`prompt` 可选，用于补充共同要求。例：
+
+```json
+{"n":3,"prompt":"水彩风格，柔和暖色","prompts":["海边日出","山顶正午","湖畔日落"],"response_format":"url"}
+```
+
+使用 multipart 改图时按顺序重复传入 `prompts` 字段，所有输出共用参考图。省略 `n` 时始终按 1 张处理，描述条数不符或单项为空会在预留额度前返回 400。只传 `prompt` 时每张沿用同一段提示词，接口不会根据文字增加张数。
 
 批量任务先预留 `n` 张额度，按并发上限分批执行。部分成功时，响应中 `partial: true`、`failed_count` 表示失败张数，`data` 只包含成功项，`index` 为从 0 开始的原始位置。例如请求 3 张，返回下标 0、2，表示第 2 张失败，实际扣 2 张。请勿重复提交整个批次。API 改图不会在历史中保存上传的原始文件，重试需重新提供参考图。
 
@@ -101,6 +111,8 @@ curl -fsS "$BASE/v1/audio/transcriptions" \
 | --- | --- |
 | HTTP 401 | 密钥是否已停用、输入有误或缺少 Bearer 请求头 |
 | HTTP 403 | 当前密钥的外部开关、模型、套餐和生图线路是否匹配 |
-| HTTP 429 | 每日额度是否用完、请求张数是否超过剩余额度，或是否已有任务占满并发 |
+| HTTP 422 · `image_model_mismatch` | 上游明确返回了不匹配的模型，服务已停止自动重试 |
+| HTTP 429 · `upstream_rate_limit` | 上游暂时限额，按 `Retry-After` 给出的秒数等待后再试。Codex 生图会暂时跳过受限账号 |
+| 其他 HTTP 429 | 每日额度是否用完、请求张数是否超过剩余额度，或是否已有任务占满并发 |
 | 图片链接打不开 | 服务外部地址、链接有效期、文件是否仍在或链接是否已撤销 |
 | 列表缺少某个模型 | 用管理员身份刷新号池可用模型，检查额度，再核对个人密钥授权 |

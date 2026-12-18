@@ -44,3 +44,12 @@ func TestWriteImageErrorPrepareRejected(t *testing.T) {
 		t.Fatalf("message should explain the reference image limit: %q", body.Error.Message)
 	}
 }
+
+func TestWriteImageRateLimit(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	writeImageError(ctx, &service.ImageError{Status: 429, Code: "upstream_rate_limit", Type: "rate_limit_error", RetryAfter: 2707, Err: errors.New("上游生图额度暂时受限")})
+	if recorder.Code != 429 || recorder.Header().Get("Retry-After") != "2707" || !strings.Contains(recorder.Body.String(), `"code":"upstream_rate_limit"`) {
+		t.Fatal(recorder.Code, recorder.Header(), recorder.Body.String())
+	}
+}

@@ -90,7 +90,11 @@ func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID strin
 	if len(req.Images) > 0 {
 		kind = "API 改图"
 	}
-	turn := map[string]any{"model": req.Model, "prompt": req.Prompt, "settings": settings, "references": []any{}, "source": kind}
+	prompt := req.DisplayPrompt()
+	turn := map[string]any{"model": req.Model, "prompt": prompt, "settings": settings, "references": []any{}, "source": kind}
+	if req.Prompts != nil {
+		turn["batch"] = map[string]any{"common": req.Prompt, "items": req.Prompts}
+	}
 	parts := make([]map[string]any, req.Count)
 	for index := range parts {
 		parts[index] = map[string]any{"type": "image_task", "status": "error", "index": index + 1, "error": "第 " + strconv.Itoa(index+1) + " 张生成失败"}
@@ -104,8 +108,8 @@ func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID strin
 	if failure != nil {
 		reply["content"] = "图片请求未完成，请检查调用结果后重试。"
 	}
-	_, err := s.Create(ctx, repository.Conversation{OwnerID: ownerID, Title: kind + " · " + title(req.Prompt), Type: "image", Model: req.Model,
-		Messages: []map[string]any{{"role": "user", "content": req.Prompt}, reply},
+	_, err := s.Create(ctx, repository.Conversation{OwnerID: ownerID, Title: kind + " · " + title(prompt), Type: "image", Model: req.Model,
+		Messages: []map[string]any{{"role": "user", "content": prompt}, reply},
 		Extra:    map[string]any{"source": "api", "image_settings": settings},
 	})
 	return err

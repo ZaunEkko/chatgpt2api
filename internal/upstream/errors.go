@@ -18,6 +18,7 @@ type UpstreamHTTPError struct {
 	Context    string
 	StatusCode int
 	Body       string
+	RetryAfter string
 }
 
 func (e *UpstreamHTTPError) Error() string {
@@ -27,7 +28,7 @@ func (e *UpstreamHTTPError) Error() string {
 func responseError(context string, response *http.Response) error {
 	body, _ := io.ReadAll(response.Body)
 	response.Body.Close()
-	return &UpstreamHTTPError{Context: context, StatusCode: response.StatusCode, Body: string(body)}
+	return &UpstreamHTTPError{Context: context, StatusCode: response.StatusCode, Body: string(body), RetryAfter: response.Header.Get("Retry-After")}
 }
 
 // transientFragments match connection-level failures that are worth retrying.

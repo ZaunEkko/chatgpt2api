@@ -113,7 +113,7 @@ func (c *CodexAPI) ImageInput(prompt string, images []string) []map[string]any {
 	return []map[string]any{{"role": "user", "content": content}}
 }
 
-func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string) ([]byte, error) {
+func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string) (*CodexImage, error) {
 	if IsNativeImageVariant(imageModel) {
 		return c.nativeImage(ctx, prompt, imageModel, images, size, quality)
 	}
@@ -138,7 +138,11 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, responseError("/backend-api/codex/responses", response)
 	}
-	return c.ReadImage(response.Body)
+	image, err := c.ReadImage(response.Body)
+	if err != nil {
+		return nil, err
+	}
+	return &CodexImage{Data: image}, nil
 }
 
 // ReadImage 读取 Codex Responses 流里的图片结果。

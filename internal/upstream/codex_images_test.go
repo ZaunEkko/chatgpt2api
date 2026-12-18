@@ -1,10 +1,49 @@
 package upstream
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"image"
+	"image/png"
 	"strings"
 	"testing"
 )
+
+func TestNativeImageFamilyAndExplicitConflicts(t *testing.T) {
+	const wanted = "gpt-image-2.6-sunburst"
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 3, 2))); err != nil {
+		t.Fatal(err)
+	}
+	read := func(top, item string) (*CodexImage, error) {
+		body := fmt.Sprintf(`{"model":%q,"size":"3x2","data":[{"model":%q,"b64_json":%q}]}`, top, item, base64.StdEncoding.EncodeToString(data.Bytes()))
+		return readNativeImage(strings.NewReader(body), wanted)
+	}
+	for _, v := range [][3]string{
+		{"gpt-image-2-codex", "", "gpt-image-2-codex"},
+		{"gpt-image-2-codex", wanted, wanted},
+		{wanted + "-2026-12-18", "", wanted + "-2026-12-18"},
+		{"", "", ""},
+	} {
+		got, err := read(v[0], v[1])
+		if err != nil || !bytes.Equal(got.Data, data.Bytes()) || got.Model != v[2] || got.Size != "3x2" {
+			t.Fatalf("unexpected response for %q: %v", v, err)
+		}
+	}
+	for _, v := range [][2]string{
+		{"gpt-image-2-codex", "gpt-image-2.6-flare"},
+		{"gpt-image-2.5-sunburst", wanted},
+		{"gpt-image-2", ""},
+		{"", "gpt-image-2-codex"},
+	} {
+		if _, err := read(v[0], v[1]); !errors.Is(err, ErrImageModelMismatch) {
+			t.Fatalf("accepted conflicting model %q: %v", v, err)
+		}
+	}
+}
 
 func TestExplicitImageVariant(t *testing.T) {
 	const model = "gpt-image-2.6-sunburst"

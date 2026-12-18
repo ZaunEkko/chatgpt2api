@@ -10,17 +10,24 @@ import (
 )
 
 var errStreamHandoff = errors.New("stream handoff")
+
+type partialHandoff struct{ text string }
+
+func (*partialHandoff) Error() string { return errStreamHandoff.Error() }
+func (*partialHandoff) Unwrap() error { return errStreamHandoff }
+
 var ErrEmptyCompletion = errors.New("模型提前结束，未返回正文。请尝试自动思考或换一个模型。")
 
 // A handoff ends the initial SSE connection before the text is ready.
 // Read the same turn on the same account; never submit the prompt again.
-func finishHandoff(ctx context.Context, id, userID string, fetch func(context.Context, string) (map[string]any, error), delta func(string) error) (string, string, error) {
+func finishHandoff(ctx context.Context, id, userID, messageID, sent string, fetch func(context.Context, string) (map[string]any, error), delta func(string) error) (string, string, error) {
 	if _, err := uuid.Parse(id); err != nil || userID == "" {
 		return id, "", errors.New("无法确认本轮对话，请重试。")
 	}
 	wait, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	for delay := time.Duration(0); ; delay = min(delay+500*time.Millisecond, 3*time.Second) {
+	delay := time.Duration(0)
+	for {
 		select {
 		case <-wait.Done():
 			if ctx.Err() != nil {
@@ -30,6 +37,7 @@ func finishHandoff(ctx context.Context, id, userID string, fetch func(context.Co
 		case <-time.After(delay):
 		}
 		detail, err := fetch(wait, id)
+		delay = min(delay+500*time.Millisecond, 3*time.Second)
 		if err != nil {
 			if wait.Err() != nil {
 				continue
@@ -44,20 +52,40 @@ func finishHandoff(ctx context.Context, id, userID string, fetch func(context.Co
 		if state == "failed" {
 			return id, "", errors.New("模型未能完成回复，请稍后重试。")
 		}
-		if state == "finished_partial_completion" && text == "" {
+		if state == "finished_partial_completion" {
+			if sent != "" {
+				return id, messageID, errors.New("回复提前结束，已保留收到的内容。")
+			}
 			return id, "", ErrEmptyCompletion
 		}
-		if text != "" {
-			if delta != nil {
-				err = delta(text)
+		if state == "" {
+			continue
+		}
+		// Polls contain cumulative snapshots. Never replay a prefix, splice
+		// two answers together or treat an unchanged snapshot as completion.
+		if (messageID != "" && mid != messageID) || !strings.HasPrefix(text, sent) {
+			if state == "finished_successfully" {
+				return id, messageID, errors.New("回复内容发生变化，无法继续接收。")
 			}
-			return id, mid, err
+			continue
+		}
+		if len(text) > len(sent) {
+			if delta != nil {
+				if err := delta(text[len(sent):]); err != nil {
+					return id, mid, err
+				}
+			}
+			sent, messageID = text, mid
+			delay = 500 * time.Millisecond
+		}
+		if state == "finished_successfully" {
+			return id, mid, nil
 		}
 	}
 }
 
-// Historical messages, unfinished drafts and hidden/tool output must not
-// be interpreted as the reply to this request.
+// Only the current user's turn can produce output. For incomplete messages
+// require an explicit final channel: hidden drafts and tools are not answers.
 func handoffAnswer(detail map[string]any, userID string) (string, string, string) {
 	messages := conversationMessages(detail)
 	var mid, text string
@@ -76,6 +104,12 @@ func handoffAnswer(detail map[string]any, userID string) (string, string, string
 		}
 		meta, _ := msg["metadata"].(map[string]any)
 		if meta["is_visually_hidden_from_conversation"] == true {
+			continue
+		}
+		if msg["status"] == "in_progress" && msg["channel"] == "final" {
+			if id, _ := msg["id"].(string); id != "" {
+				mid, text, state = id, messageText(msg), "in_progress"
+			}
 			continue
 		}
 		if msg["end_turn"] == true && (msg["status"] == "finished_partial_completion" || msg["status"] == "failed") {

@@ -533,7 +533,7 @@ func (h *AIHandler) images(c *gin.Context) {
 	if strings.HasSuffix(c.Request.URL.Path, "/edits") {
 		summary = "图生图"
 	}
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.Prompt, time.Now())
+	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.DisplayPrompt(), time.Now())
 	results, err := h.generate(c, request, callLog)
 	if err != nil {
 		writeImageError(c, err)
@@ -542,6 +542,12 @@ func (h *AIHandler) images(c *gin.Context) {
 	data := make([]gin.H, 0, len(results))
 	for _, result := range results {
 		item := gin.H{"revised_prompt": result.RevisedPrompt, "index": result.Index}
+		if result.UpstreamModel != "" {
+			item["upstream_model"] = result.UpstreamModel
+		}
+		if result.UpstreamSize != "" {
+			item["upstream_size"] = result.UpstreamSize
+		}
 		if request.ResponseFormat == "url" {
 			item["url"] = result.URL
 			item["asset_id"] = result.AssetID
@@ -597,6 +603,10 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 			return result, errors.New("n must be an integer")
 		}
 		result.Count = count
+		result.Prompts = c.PostFormArray("prompts")
+		if err := result.ValidatePrompts(); err != nil {
+			return result, err
+		}
 		result.Stream, err = strconv.ParseBool(c.DefaultPostForm("stream", "false"))
 		if err != nil {
 			return result, errors.New("stream must be a boolean")
@@ -710,6 +720,19 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 		}
 		result.Count = int(value)
 	}
+	if raw, ok := body["prompts"]; ok {
+		items, ok := raw.([]any)
+		if !ok || len(items) > 10 {
+			return result, errors.New("prompts 必须是最多 10 条描述的数组")
+		}
+		result.Prompts = make([]string, len(items))
+		for i, item := range items {
+			result.Prompts[i], _ = item.(string)
+		}
+	}
+	if err := result.ValidatePrompts(); err != nil {
+		return result, err
+	}
 	if value, ok := body["history_id"].(float64); ok {
 		id := int64(value)
 		result.HistoryID = &id
@@ -738,12 +761,6 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 	return validateImageRequest(c, result)
 }
 func validateImageRequest(c *gin.Context, result service.ImageRequest) (service.ImageRequest, error) {
-	if result.Prompt == "" {
-		return result, errors.New("prompt is required")
-	}
-	if result.Count < 1 || result.Count > 10 {
-		return result, errors.New("n must be between 1 and 10")
-	}
 	if strings.HasSuffix(c.Request.URL.Path, "/edits") && len(result.Images) == 0 {
 		return result, errors.New("image file or image_url is required")
 	}
@@ -803,7 +820,7 @@ func responseUsage(messages []map[string]any, text string, model string) map[str
 }
 func startSSE(c *gin.Context) {
 	c.Header("Content-Type", "text/event-stream")
-	c.Header("Cache-Control", "no-cache")
+	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 	c.Writer.WriteString(": stream-open\n\n")
@@ -1162,6 +1179,9 @@ func writeImageError(c *gin.Context, err error) {
 			code = imageErr.Code
 		}
 		param = imageErr.Param
+		if imageErr.Status == http.StatusTooManyRequests && imageErr.RetryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(imageErr.RetryAfter))
+		}
 	}
 	message := err.Error()
 	lower := strings.ToLower(message)

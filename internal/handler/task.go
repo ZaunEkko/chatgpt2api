@@ -53,7 +53,12 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 	if body.Quality == "" {
 		body.Quality = "auto"
 	}
-	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), service.ImageRequest{Prompt: body.Prompt, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", BaseURL: requestBaseURL(c)}, body.HistoryID, body.TurnID, "image_generation")
+	request := service.ImageRequest{Prompt: body.Prompt, Prompts: body.Prompts, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", BaseURL: requestBaseURL(c)}
+	if err := request.ValidatePrompts(); err != nil {
+		writeImageInputError(c, err)
+		return
+	}
+	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, body.HistoryID, body.TurnID, "image_generation")
 	writeTask(c, item, err)
 }
 func (h *TaskHandler) imageEdit(c *gin.Context) {
@@ -100,11 +105,12 @@ func taskResponse(item repository.Task) gin.H {
 }
 
 type ImageGenerationRequest struct {
-	Prompt    string `json:"prompt" binding:"required"`
-	HistoryID *int64 `json:"history_id"`
-	TurnID    *int64 `json:"turn_id"`
-	Model     string `json:"model"`
-	Count     int    `json:"n"`
-	Size      string `json:"size"`
-	Quality   string `json:"quality"`
+	Prompt    string   `json:"prompt"`
+	Prompts   []string `json:"prompts"`
+	HistoryID *int64   `json:"history_id"`
+	TurnID    *int64   `json:"turn_id"`
+	Model     string   `json:"model"`
+	Count     int      `json:"n"`
+	Size      string   `json:"size"`
+	Quality   string   `json:"quality"`
 }

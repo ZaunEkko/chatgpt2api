@@ -144,6 +144,9 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 		}
 		if event["error"] != nil || event["error_code"] != nil || eventType == "error" {
 			failed = true
+			if requireText && current != "" {
+				return conversationID, messageID, errors.New("模型回复中断，已保留收到的内容。")
+			}
 		}
 		if id, ok := event["conversation_id"].(string); ok {
 			conversationID = id
@@ -200,6 +203,9 @@ func readConversationSSEWithMessage(reader io.Reader, delta func(string) error, 
 	}
 	if err := scanner.Err(); err != nil {
 		return conversationID, messageID, err
+	}
+	if requireText && handedOff && !failed && conversationID != "" && current != "" {
+		return conversationID, messageID, &partialHandoff{text: current}
 	}
 	if current == "" && requireText {
 		if !failed && conversationID != "" && (handedOff || messageID != "") {

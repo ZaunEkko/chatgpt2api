@@ -23,6 +23,12 @@ func imageTaskUsage(request ImageRequest, results []ImageResult) (int, int, int)
 
 func ImageUsage(request ImageRequest, results []ImageResult) map[string]any {
 	inputText := CountTextTokens(request.Prompt, request.Model)
+	if request.Prompts != nil {
+		inputText = 0
+		for i := range request.Prompts {
+			inputText += CountTextTokens(request.PromptFor(i), request.Model)
+		}
+	}
 	inputImages := 0
 	for _, data := range request.Images {
 		if width, height, ok := imageDimensions(data); ok {

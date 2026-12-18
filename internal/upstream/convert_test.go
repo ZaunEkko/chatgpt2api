@@ -1,9 +1,23 @@
 package upstream
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestReadConversationSSEPartialErrorDoesNotCompleteOrRetry(t *testing.T) {
+	stream := `data: {"conversation_id":"test","message":{"id":"new","author":{"role":"assistant"},"channel":"final","content":{"parts":["第一段"]}}}
+data: {"type":"stream_handoff"}
+data: {"type":"error","error":{"message":"upstream failed"}}
+data: [DONE]
+`
+	var output strings.Builder
+	_, err := readConversationSSE(strings.NewReader(stream), func(s string) error { output.WriteString(s); return nil })
+	if err == nil || errors.Is(err, errStreamHandoff) || errors.Is(err, ErrEmptyCompletion) || output.String() != "第一段" {
+		t.Fatalf("output = %q, error = %v", output.String(), err)
+	}
+}
 
 func TestReadConversationSSEIgnoresCompletedAssistantHistory(t *testing.T) {
 	stream := strings.Join([]string{

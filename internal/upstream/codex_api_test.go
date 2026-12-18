@@ -5,9 +5,9 @@ import (
 	"os"
 	"testing"
 
-	"github.com/ZaunEkko/chatgpt2api/internal/upstream"
 	"github.com/ZaunEkko/chatgpt2api/internal/config"
 	"github.com/ZaunEkko/chatgpt2api/internal/service"
+	"github.com/ZaunEkko/chatgpt2api/internal/upstream"
 )
 
 func TestCodexAPIImageIntegration(t *testing.T) {
@@ -21,7 +21,7 @@ func TestCodexAPIImageIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(image) == 0 {
+	if len(image.Data) == 0 {
 		t.Fatal("missing image")
 	}
 }

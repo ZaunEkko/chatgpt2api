@@ -51,6 +51,9 @@ func (s *TaskService) ResolveModel(ctx context.Context, id Identity, name string
 }
 
 func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, request ImageRequest, historyID *int64, turnID *int64, kind string) (repository.Task, error) {
+	if err := request.ValidatePrompts(); err != nil {
+		return repository.Task{}, err
+	}
 	model, err := s.ai.ResolveModel(ctx, identity, request.Model, true)
 	if err != nil {
 		return repository.Task{}, err
@@ -76,14 +79,15 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 			s.ai.settle(request.ticket, 0)
 		}
 	}()
-	taskTitle := title(request.Prompt)
+	prompt := request.DisplayPrompt()
+	taskTitle := title(prompt)
 	if historyID != nil {
 		if history, err := s.repo.Task(ctx, identity.ID, *historyID); err == nil {
 			taskTitle = history.Title
 		}
 	}
 	now := time.Now().UTC()
-	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: request.Prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
+	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
 	item, err = s.repo.EnqueueTask(ctx, item)
 	if err == nil {
 		queued = true

@@ -52,14 +52,14 @@ export default function Docs({ user }: { user: Session }) {
       !!image,
       '图片生成',
       '/v1/images/generations',
-      'prompt 为提示词，n 可选 1–10。size 为尺寸，quality 为质量。返回 data[].url 和 asset_id，链接一小时有效。改用 b64_json 可获取图片内容。部分成功时只返回成功项，index 从 0 开始，failed_count 为失败张数。',
+      'n 为 1–10 张。只传 prompt 时用同一描述生成多张；逐张生成可传 prompts: ["日出", "日落"] 和 n: 2，prompt 作为共同要求。数量不符会拒绝请求。size 为尺寸，quality 为质量。返回 data[].url 和 asset_id，链接一小时有效。改用 b64_json 可获取图片内容。部分成功时只返回成功项，index 从 0 开始，failed_count 为失败张数。',
       { model: image?.id, prompt: '白底蓝墨水山脉插画', n: 1, size: '1024x1024', response_format: 'url' },
     ],
     [
       !!image,
       '图片编辑',
       '/v1/images/edits',
-      '使用 multipart 表单上传参考图，多个文件可重复传入 image。生成和编辑的结果会同步到你的创作记录。',
+      '使用 multipart 表单上传参考图，多个文件可重复传入 image。逐张改图时按顺序重复传入 prompts，条数须等于 n；所有图片共用参考图和 prompt。生成和编辑的结果会同步到你的创作记录。',
       '-F "image=@input.png" -F "model=' +
         (image?.id || 'auto') +
         '" -F "prompt=将天空改成暮色" -F "response_format=url"',
@@ -207,7 +207,7 @@ export default function Docs({ user }: { user: Session }) {
               </section>
             )
           })}
-          <p>401：检查密钥。403：检查外部开关、模型和线路。429：查看今日剩余额度或等待并发任务完成。</p>
+          <p>401：检查密钥。403：检查外部开关、模型和线路。429：检查额度和并发；如有 Retry-After，请等待相应秒数后再试。</p>
         </article>
       </div>
     </Page>
