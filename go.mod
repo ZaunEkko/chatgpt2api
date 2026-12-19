@@ -3,6 +3,7 @@ module github.com/ZaunEkko/chatgpt2api
 go 1.26.0
 
 require (
+	github.com/HugoSmits86/nativewebp v1.3.0
 	github.com/bogdanfinn/fhttp v0.6.8
 	github.com/bogdanfinn/tls-client v1.15.1
 	github.com/disintegration/imaging v1.6.2

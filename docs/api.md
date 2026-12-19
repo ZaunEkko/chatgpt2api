@@ -59,8 +59,11 @@ curl -fsS "$BASE/v1/images/generations" \
 | `output_format` | `png`（默认）、`jpeg`、`webp`、`gif` | `jpg` 视同 `jpeg`。`gif` 能否返回动图取决于上游模型 |
 | `background` | `auto`、`transparent`、`opaque` | 透明背景需要 `png` 或 `webp`，与 `jpeg` 同时传入返回 400 |
 | `output_compression` | 0–100 的整数 | 只对 `jpeg`、`webp` 生效，其他格式忽略 |
+| `input_fidelity` | `low`、`high` | 仅改图。`high` 更贴近参考图的细节，如人脸和标志 |
+| `mask` | 与第一张参考图同尺寸的 PNG | 仅改图。透明区域为要修改的部分 |
+| `partial_images` | 0–3 的整数 | 需同时传 `stream: true`，生成中先推送低清预览 |
 
-这些选项只在 Codex 线路生效。网页线路无法指定编码和背景，会返回上游原图，并在调用日志中注明。响应顶层的 `output_format` 和 `size` 读取自实际返回的第一张图，不是请求值，客户端应以它们为准。保存的文件按实际格式命名，例如 `.webp`、`.gif`。
+格式和背景在 Codex 线路由上游生成。上游没有按要求返回 `jpeg` 或 `webp` 时，服务在本地转码：JPEG 把透明区域铺成白色，WebP 为无损编码并保留透明，调用日志会注明。网页线路无法生成 GIF 动图或透明背景，会返回上游原图并在日志中注明。只有原生图片模型（如 `gpt-image-2.6-flare`）能返回 GIF：模型为 `auto` 或省略时自动改用密钥可用的原生模型；明确指定其他模型时，上游拒绝的原因会以 HTTP 400 原样返回。Codex 线路把蒙版和 `input_fidelity` 原样交给上游，网页线路仍按蒙版合成参考图。响应顶层的 `output_format` 和 `size` 读取自实际返回的第一张图，不是请求值，客户端应以它们为准。保存的文件按实际格式命名，例如 `.webp`、`.gif`。
 
 ```json
 {"prompt":"扁平风格的金币图标","output_format":"webp","background":"transparent","output_compression":80,"response_format":"url"}
@@ -77,6 +80,8 @@ curl -fsS "$BASE/v1/images/generations" \
 使用 multipart 改图时按顺序重复传入 `prompts` 字段，所有输出共用参考图。省略 `n` 时始终按 1 张处理，描述条数不符或单项为空会在预留额度前返回 400。只传 `prompt` 时每张沿用同一段提示词，接口不会根据文字增加张数。
 
 批量任务先预留 `n` 张额度，按并发上限分批执行。部分成功时，响应中 `partial: true`、`failed_count` 表示失败张数，`data` 只包含成功项，`index` 为从 0 开始的原始位置。例如请求 3 张，返回下标 0、2，表示第 2 张失败，实际扣 2 张。请勿重复提交整个批次。API 改图不会在历史中保存上传的原始文件，重试需重新提供参考图。
+
+设置 `stream: true` 和 `partial_images` 后，响应为事件流。每张图先发送 `image_generation.partial_image`（改图为 `image_edit.partial_image`）预览事件，字段有 `index`（第几张）、`partial_image_index` 和 `b64_json`；完成时发送 `image_generation.completed`，内容与 `data` 中对应项相同。最后仍发送 `object` 为 `image.generation.result` 的汇总事件和 `data: [DONE]`，旧客户端无需修改。流开始后出错时，以 `event: error` 发送与普通响应相同的 `error` 对象。只有 Codex 线路会发送预览；其他线路省略预览，直接返回结果。
 
 编辑图片使用表单提交。把 `input.png` 换成自己的参考图。需要多张参考图时可重复使用 `image` 字段。
 
@@ -125,6 +130,8 @@ curl -fsS "$BASE/v1/audio/transcriptions" \
 | --- | --- |
 | HTTP 401 | 密钥是否已停用、输入有误或缺少 Bearer 请求头 |
 | HTTP 403 | 当前密钥的外部开关、模型、套餐和生图线路是否匹配 |
+| HTTP 400 · `invalid_value` 等 | 上游拒绝了请求参数，`error.message` 为上游原文，例如所选模型不支持 GIF。修改参数后再试，服务不会换账号重试 |
+| HTTP 503 · `upstream_error` | 上游暂时失败。不再返回 502，避免经过 Cloudflare 等代理时错误说明被替换成网关页面 |
 | HTTP 422 · `image_model_mismatch` | 上游明确返回了不匹配的模型，服务已停止自动重试 |
 | HTTP 429 · `upstream_rate_limit` | 上游暂时限额，按 `Retry-After` 给出的秒数等待后再试。Codex 生图会暂时跳过受限账号 |
 | 其他 HTTP 429 | 每日额度是否用完、请求张数是否超过剩余额度，或是否已有任务占满并发 |

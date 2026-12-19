@@ -15,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -202,7 +203,7 @@ func (h *AIHandler) chat(c *gin.Context) {
 	id, created := service.NewID("chatcmpl-"), time.Now().Unix()
 	text, err := h.service.Text(c.Request.Context(), model, messages, effort, search, nil, callLog)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	message := gin.H{"role": "assistant", "content": text}
@@ -415,7 +416,7 @@ func (h *AIHandler) responses(c *gin.Context) {
 	id, created := service.NewID("resp_"), time.Now().Unix()
 	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), search, nil, callLog)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	if strings.TrimSpace(text) != "" {
@@ -511,7 +512,7 @@ func (h *AIHandler) messages(c *gin.Context) {
 	}
 	text, err := h.service.Text(c.Request.Context(), model, messages, thinkingEffort(body), false, nil, callLog)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	content := []any{gin.H{"type": "text", "text": protocol.VisibleToolText(text)}}
@@ -534,8 +535,25 @@ func (h *AIHandler) images(c *gin.Context) {
 		summary = "图生图"
 	}
 	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, request.Model, summary, request.DisplayPrompt(), time.Now())
+	var stream *imageStream
+	if request.Stream {
+		stream = &imageStream{c: c, prefix: "image_generation"}
+		if strings.HasSuffix(c.Request.URL.Path, "/edits") {
+			stream.prefix = "image_edit"
+		}
+		// Open the stream up front only when previews will arrive; otherwise
+		// keep answering request errors with a plain HTTP status.
+		if request.Options.PartialImages > 0 {
+			stream.open()
+			request.OnPartial = stream.partial
+		}
+	}
 	results, err := h.generate(c, request, callLog)
 	if err != nil {
+		if stream != nil && stream.started {
+			stream.fail(err)
+			return
+		}
 		writeImageError(c, err)
 		return
 	}
@@ -572,11 +590,24 @@ func (h *AIHandler) images(c *gin.Context) {
 		response["partial"] = true
 		response["failed_count"] = request.Count - len(results)
 	}
-	if request.Stream {
-		startSSE(c)
+	if stream != nil {
+		stream.open()
+		for i, result := range results {
+			event := gin.H{"index": result.Index, "created_at": response["created"], "output_format": result.Format}
+			if result.Width > 0 && result.Height > 0 {
+				event["size"] = strconv.Itoa(result.Width) + "x" + strconv.Itoa(result.Height)
+			}
+			for key, value := range data[i] {
+				event[key] = value
+			}
+			stream.event(".completed", event)
+		}
+		// The summary event stays for clients written against earlier versions.
 		response["object"] = "image.generation.result"
 		response["model"] = request.Model
+		stream.mu.Lock()
 		writeSSE(c, response)
+		stream.mu.Unlock()
 		c.Writer.WriteString("data: [DONE]\n\n")
 		c.Writer.Flush()
 		return
@@ -597,6 +628,7 @@ type resolveImageModel func(context.Context, service.Identity, string, bool) (st
 func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.ImageRequest, error) {
 	result := service.ImageRequest{Count: 1, Quality: "auto", ResponseFormat: "b64_json", BaseURL: requestBaseURL(c)}
 	authorize := func() error {
+		result.AutoModel = result.Model == "" || result.Model == "auto"
 		model, err := resolve(c.Request.Context(), identity(c), result.Model, true)
 		result.Model = model
 		return err
@@ -630,7 +662,16 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 			}
 			compression = &number
 		}
-		if result.Output, err = service.ParseImageOutput(c.PostForm("output_format"), c.PostForm("background"), compression); err != nil {
+		if result.Options, err = service.ParseImageOutput(c.PostForm("output_format"), c.PostForm("background"), compression); err != nil {
+			return result, err
+		}
+		partial := 0
+		if value := c.PostForm("partial_images"); value != "" {
+			if partial, err = strconv.Atoi(value); err != nil {
+				return result, errors.New("partial_images 须为 0–3 的整数")
+			}
+		}
+		if result.Options.InputFidelity, result.Options.PartialImages, err = service.ParseImageExtras(c.PostForm("input_fidelity"), partial, result.Stream); err != nil {
 			return result, err
 		}
 		if value := c.PostForm("history_id"); value != "" {
@@ -770,7 +811,19 @@ func parseImageRequest(c *gin.Context, resolve resolveImageModel) (service.Image
 	if err != nil {
 		return result, err
 	}
-	if result.Output, err = service.ParseImageOutput(format, background, compression); err != nil {
+	if result.Options, err = service.ParseImageOutput(format, background, compression); err != nil {
+		return result, err
+	}
+	fidelity, _ := body["input_fidelity"].(string)
+	partial := 0
+	if raw, ok := body["partial_images"]; ok && raw != nil {
+		value, ok := raw.(float64)
+		if !ok || float64(int(value)) != value {
+			return result, errors.New("partial_images 须为 0–3 的整数")
+		}
+		partial = int(value)
+	}
+	if result.Options.InputFidelity, result.Options.PartialImages, err = service.ParseImageExtras(fidelity, partial, result.Stream); err != nil {
 		return result, err
 	}
 	for _, key := range []string{"images", "image", "image_url"} {
@@ -1188,7 +1241,7 @@ func imageRequestFromMessages(messages []map[string]any, model string, body map[
 	// This path has no error return; an invalid output option falls back
 	// to the defaults rather than failing the conversation.
 	output, _ := service.ParseImageOutput(format, background, compression)
-	return service.ImageRequest{Prompt: prompt.String(), Model: model, Count: count, Size: size, Quality: quality, ResponseFormat: "url", Output: output, BaseURL: baseURL, Images: images, ImageNames: names, ImageMIMEs: mimeTypes}
+	return service.ImageRequest{Prompt: prompt.String(), Model: model, Count: count, Size: size, Quality: quality, ResponseFormat: "url", Options: output, BaseURL: baseURL, Images: images, ImageNames: names, ImageMIMEs: mimeTypes}
 }
 func imageString(value any, fallback string) string {
 	text, _ := value.(string)
@@ -1226,7 +1279,13 @@ func imageModalityRequested(value any) bool {
 }
 
 func writeImageError(c *gin.Context, err error) {
-	status, errorType, code, param := http.StatusBadGateway, "server_error", "upstream_error", any(nil)
+	status, body := imageErrorBody(c, err)
+	c.JSON(status, body)
+}
+
+// imageErrorBody builds the OpenAI-style error for an image failure.
+func imageErrorBody(c *gin.Context, err error) (int, gin.H) {
+	status, errorType, code, param := statusUpstreamFailed, "server_error", "upstream_error", any(nil)
 	var imageErr *service.ImageError
 	if errors.As(err, &imageErr) {
 		if imageErr.Status != 0 {
@@ -1250,7 +1309,50 @@ func writeImageError(c *gin.Context, err error) {
 	} else if strings.Contains(lower, "backend-api/") || strings.Contains(lower, "status=") || strings.Contains(lower, "body=") || strings.Contains(lower, "chatgpt.com") || strings.Contains(lower, "upstreamhttperror") {
 		message = "The image generation request failed. Please try again later."
 	}
-	c.JSON(status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}})
+	return status, gin.H{"error": gin.H{"message": message, "type": errorType, "param": param, "code": code}}
+}
+
+// imageStream writes Images API stream events. Previews arrive from one
+// goroutine per image, so every write holds mu.
+type imageStream struct {
+	c       *gin.Context
+	prefix  string
+	mu      sync.Mutex
+	started bool
+}
+
+func (s *imageStream) open() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.started {
+		startSSE(s.c)
+		s.started = true
+	}
+}
+
+func (s *imageStream) event(kind string, value gin.H) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value["type"] = s.prefix + kind
+	data, _ := json.Marshal(value)
+	s.c.Writer.WriteString("event: " + s.prefix + kind + "\ndata: " + string(data) + "\n\n")
+	s.c.Writer.Flush()
+}
+
+func (s *imageStream) partial(index int, partialIndex int, data []byte) {
+	s.event(".partial_image", gin.H{"index": index, "partial_image_index": partialIndex, "created_at": time.Now().Unix(), "output_format": service.ImageFormat(data), "b64_json": base64.StdEncoding.EncodeToString(data)})
+}
+
+// fail reports an error after the stream has started, when an HTTP status
+// can no longer be sent.
+func (s *imageStream) fail(err error) {
+	_, body := imageErrorBody(s.c, err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	body["type"] = "error"
+	data, _ := json.Marshal(body)
+	s.c.Writer.WriteString("event: error\ndata: " + string(data) + "\n\ndata: [DONE]\n\n")
+	s.c.Writer.Flush()
 }
 
 func (h *AIHandler) authorizeBody(c *gin.Context, model string, body map[string]any) (string, bool) {

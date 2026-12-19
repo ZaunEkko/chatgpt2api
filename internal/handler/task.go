@@ -58,7 +58,7 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, err)
 		return
 	}
-	request := service.ImageRequest{Prompt: body.Prompt, Prompts: body.Prompts, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", Output: output, BaseURL: requestBaseURL(c)}
+	request := service.ImageRequest{Prompt: body.Prompt, Prompts: body.Prompts, Model: body.Model, Count: body.Count, Size: body.Size, Quality: body.Quality, ResponseFormat: "url", Options: output, AutoModel: body.Model == "" || body.Model == "auto", BaseURL: requestBaseURL(c)}
 	if err := request.ValidatePrompts(); err != nil {
 		writeImageInputError(c, err)
 		return

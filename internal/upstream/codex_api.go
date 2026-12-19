@@ -113,12 +113,12 @@ func (c *CodexAPI) ImageInput(prompt string, images []string) []map[string]any {
 	return []map[string]any{{"role": "user", "content": content}}
 }
 
-func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string, output ImageOutput) (*CodexImage, error) {
+func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model string, imageModel string, images []string, size string, quality string, output ImageOptions) (*CodexImage, error) {
 	if IsNativeImageVariant(imageModel) {
 		return c.nativeImage(ctx, prompt, imageModel, images, size, quality, output)
 	}
 	tool := map[string]any{"type": "image_generation", "model": imageModel, "action": map[bool]string{true: "edit", false: "generate"}[len(images) > 0], "size": size, "quality": quality}
-	output.Apply(tool)
+	output.Apply(tool, len(images) > 0, "input_image_mask")
 	payload := map[string]any{"model": model, "instructions": "Use the image_generation tool to create exactly one image for the user's request. Return the generated image result.", "store": false, "input": c.ImageInput(prompt, images), "tools": []map[string]any{tool}, "tool_choice": map[string]string{"type": "image_generation"}, "parallel_tool_calls": false, "stream": true}
 	data, _ := json.Marshal(payload)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseurl, bytes.NewReader(data))
@@ -140,7 +140,7 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, responseError("/backend-api/codex/responses", response)
 	}
-	image, err := c.ReadImage(response.Body)
+	image, err := c.readImage(response.Body, output.OnPartial)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +150,10 @@ func (c *CodexAPI) StartImageGen(ctx context.Context, prompt string, model strin
 // ReadImage 读取 Codex Responses 流里的图片结果。
 // 新版本把结果放在 response.output_item.done 的 image_generation_call 里，
 // 也可能在 response.completed 的 output 数组里返回。
-func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
+func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) { return c.readImage(reader, nil) }
+
+// readImage also hands partial_image previews to onPartial when it is set.
+func (c *CodexAPI) readImage(reader io.Reader, onPartial func(int, []byte)) ([]byte, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
@@ -174,6 +177,14 @@ func (c *CodexAPI) ReadImage(reader io.Reader) ([]byte, error) {
 			return nil, errors.New("Codex 图片生成失败: " + messageString(event))
 		}
 		switch eventType {
+		case "response.image_generation_call.partial_image":
+			if onPartial != nil {
+				encoded, _ := event["partial_image_b64"].(string)
+				index, _ := event["partial_image_index"].(float64)
+				if data, err := base64.StdEncoding.DecodeString(encoded); err == nil && len(data) > 0 {
+					onPartial(int(index), data)
+				}
+			}
 		case "response.output_item.done":
 			item, _ := event["item"].(map[string]any)
 			if data, ok := decodeCodexImageItem(item); ok {

@@ -17,7 +17,7 @@ func TestCodexAPIImageIntegration(t *testing.T) {
 	}
 	cfg := &config.Config{}
 	client := upstream.NewCodexAPI(token, upstream.CodexBaseURL, "", service.NewProxyService(cfg))
-	image, err := client.StartImageGen(context.Background(), "A highly detailed square 2K image of a quiet futuristic library at sunrise", "gpt-6-luna", "gpt-image-2.6", nil, "2048x2048", "auto", upstream.ImageOutput{})
+	image, err := client.StartImageGen(context.Background(), "A highly detailed square 2K image of a quiet futuristic library at sunrise", "gpt-6-luna", "gpt-image-2.6", nil, "2048x2048", "auto", upstream.ImageOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

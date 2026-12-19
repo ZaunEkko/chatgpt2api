@@ -116,6 +116,11 @@ func writeResult(c *gin.Context, value any, err error) {
 	c.JSON(http.StatusOK, value)
 }
 
+// statusUpstreamFailed answers failures of ChatGPT or another upstream.
+// It is 503, not 502, because Cloudflare replaces an origin 502 body with
+// its own error page and the client would never see the real reason.
+const statusUpstreamFailed = http.StatusServiceUnavailable
+
 func writeError(c *gin.Context, status int, err error) {
 	c.JSON(status, gin.H{"detail": gin.H{"error": err.Error()}})
 }

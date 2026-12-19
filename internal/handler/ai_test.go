@@ -144,11 +144,11 @@ func testContext(request *http.Request) *gin.Context {
 
 func TestImageOutputOptions(t *testing.T) {
 	req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "icon", "output_format": "webp", "background": "transparent", "output_compression": 80})
-	if err != nil || req.Output.Format != "webp" || req.Output.Background != "transparent" || req.Output.Compression == nil || *req.Output.Compression != 80 {
-		t.Fatal("JSON output options not parsed", err, req.Output)
+	if err != nil || req.Options.Format != "webp" || req.Options.Background != "transparent" || req.Options.Compression == nil || *req.Options.Compression != 80 {
+		t.Fatal("JSON output options not parsed", err, req.Options)
 	}
-	if req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "plain"}); err != nil || req.Output.Format != "" || req.Output.Background != "" {
-		t.Fatal("omitted options must keep defaults", err, req.Output)
+	if req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "plain"}); err != nil || req.Options.Format != "" || req.Options.Background != "" {
+		t.Fatal("omitted options must keep defaults", err, req.Options)
 	}
 	for _, body := range []map[string]any{
 		{"prompt": "x", "output_format": "svg"},
@@ -172,7 +172,23 @@ func TestImageOutputOptions(t *testing.T) {
 	writer.Close()
 	c := testContext(httptest.NewRequest(http.MethodPost, "/v1/images/edits", &buf))
 	c.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	if req, err := parseImageRequest(c, allowParsedModel); err != nil || req.Output.Format != "gif" || req.Output.Background != "opaque" {
-		t.Fatal("multipart output options not parsed", err, req.Output)
+	if req, err := parseImageRequest(c, allowParsedModel); err != nil || req.Options.Format != "gif" || req.Options.Background != "opaque" {
+		t.Fatal("multipart output options not parsed", err, req.Options)
+	}
+	req, err = parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "x", "input_fidelity": "high", "partial_images": 2, "stream": true})
+	if err != nil || req.Options.InputFidelity != "high" || req.Options.PartialImages != 2 {
+		t.Fatal("input_fidelity or partial_images not parsed", err, req.Options)
+	}
+	if req, err := parseJSONImageRequest(t, "/v1/images/generations", map[string]any{"prompt": "x", "partial_images": 2}); err != nil || req.Options.PartialImages != 0 {
+		t.Fatal("previews need stream", err, req.Options)
+	}
+	for _, body := range []map[string]any{
+		{"prompt": "x", "input_fidelity": "max"},
+		{"prompt": "x", "partial_images": 4, "stream": true},
+		{"prompt": "x", "partial_images": 1.5, "stream": true},
+	} {
+		if _, err := parseJSONImageRequest(t, "/v1/images/generations", body); err == nil {
+			t.Fatal("accepted invalid edit options", body)
+		}
 	}
 }

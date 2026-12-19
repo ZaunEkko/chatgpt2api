@@ -59,7 +59,7 @@ func (h *AudioHandler) speech(c *gin.Context) {
 	data, contentType, err := h.service.Speech(c.Request.Context(), service.SpeechRequest{Input: body.Input, Voice: body.Voice, Model: body.Model, Format: body.ResponseFormat}, callLog)
 	if err != nil {
 		callLog.Save("语音合成失败", "failed", map[string]any{"error": err.Error()})
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	callLog.Save("语音合成完成", "success", map[string]any{"bytes": len(data), "content_type": contentType})
@@ -102,7 +102,7 @@ func (h *AudioHandler) transcriptions(c *gin.Context) {
 	text, err := h.service.Transcribe(c.Request.Context(), data, header.Filename, contentType, callLog)
 	if err != nil {
 		callLog.Save("语音转写失败", "failed", map[string]any{"error": err.Error()})
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	if strings.TrimSpace(text) == "" {

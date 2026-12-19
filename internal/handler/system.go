@@ -93,7 +93,7 @@ func (h *SystemHandler) updateSettings(c *gin.Context) {
 			var err error
 			entries, _, err = h.catalog.Snapshot(c.Request.Context(), false)
 			if err != nil {
-				writeError(c, 502, err)
+				writeError(c, statusUpstreamFailed, err)
 				return
 			}
 		}

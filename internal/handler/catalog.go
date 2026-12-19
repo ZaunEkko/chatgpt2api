@@ -27,7 +27,7 @@ func (h *CatalogHandler) list(c *gin.Context) {
 	viewer := identity(c)
 	ids, err := h.service.Visible(c.Request.Context(), viewer, refresh)
 	if err != nil {
-		writeError(c, http.StatusBadGateway, err)
+		writeError(c, statusUpstreamFailed, err)
 		return
 	}
 	defaultImage := h.service.Preferred(viewer, ids, true)
@@ -86,7 +86,7 @@ func (h *CatalogHandler) RegisterAdmin(router *gin.RouterGroup) {
 			entries, partial, err = h.service.Snapshot(c.Request.Context(), refresh)
 		}
 		if err != nil {
-			writeError(c, 502, err)
+			writeError(c, statusUpstreamFailed, err)
 			return
 		}
 		data := []service.ModelEntry{}

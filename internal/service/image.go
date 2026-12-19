@@ -463,13 +463,8 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 	if err != nil {
 		return nil, err
 	}
-	pngs := items[:0]
-	for _, item := range items {
-		if filepath.Ext(item.path) == ".png" {
-			pngs = append(pngs, item)
-		}
-	}
-	items = pngs
+	// localImages already skips thumbnails and non-image files, and the
+	// directory only holds generated images, so every format can be freed.
 	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
 	removed, freed := 0, int64(0)
 	for _, item := range items {

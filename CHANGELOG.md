@@ -1,5 +1,15 @@
 # 更新记录
 
+## 1.0.0-beta.4 - 2026-12-19
+
++ [新增] 改图支持 input_fidelity（low、high）。Codex 线路把蒙版原样交给上游，不再先合成到参考图。
++ [新增] stream 为 true 时支持 partial_images（0–3），按官方事件格式推送生成中的预览，并保留原有汇总事件。
++ [新增] 上游没有按要求返回 JPEG 或 WebP 时在本地转码，JPEG 把透明区域铺成白色，WebP 无损并保留透明。
++ [优化] 请求 GIF 且模型为 auto 时自动选用支持动图的原生模型，明确指定的模型不会被替换。
++ [修复] 上游拒绝请求参数时返回 HTTP 400 和上游原文，不再换账号重试，也不再显示为 502。
++ [修复] 上游故障改为返回 503，避免经过 Cloudflare 时错误说明被网关页面替换。
++ [修复] 清理磁盘空间时按时间删除所有格式的生成图片，不再只清理 PNG。
+
 ## 1.0.0-beta.3 - 2026-12-18
 
 + [新增] 生图和改图 API 支持 output_format（png、jpeg、webp、gif）、background（auto、transparent、opaque）和 output_compression，Codex 线路原样传给上游，可生成透明背景图和 GIF 动图。

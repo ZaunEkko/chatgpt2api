@@ -48,10 +48,29 @@ func TestNewImageErrorPrepareRejection(t *testing.T) {
 func TestNewImageErrorKeepsOtherUpstreamErrors(t *testing.T) {
 	err := &chatgpt.UpstreamHTTPError{Context: "/backend-api/f/conversation", StatusCode: http.StatusUnprocessableEntity, Body: "unexpected"}
 	imageErr := newImageError(err)
-	if imageErr.Status != http.StatusBadGateway || imageErr.Code != "upstream_error" {
+	if imageErr.Status != http.StatusServiceUnavailable || imageErr.Code != "upstream_error" {
 		t.Fatalf("status=%d code=%q", imageErr.Status, imageErr.Code)
 	}
 	if !imageRetryable(imageErr) {
 		t.Fatal("generic upstream failure should stay retryable")
+	}
+}
+
+func TestUpstreamRequestErrorBecomes400(t *testing.T) {
+	body := `{"error":{"message":"GIF output is not enabled for the model 'gpt-image-2-codex'.","type":"image_generation_user_error","param":"tools","code":"invalid_value"}}`
+	imageErr := newImageError(&chatgpt.UpstreamHTTPError{Context: "/backend-api/codex/responses", StatusCode: http.StatusBadRequest, Body: body})
+	if imageErr.Status != http.StatusBadRequest || imageErr.Type != "invalid_request_error" || imageErr.Code != "invalid_value" || imageErr.Param != "tools" {
+		t.Fatalf("status=%d type=%q code=%q param=%v", imageErr.Status, imageErr.Type, imageErr.Code, imageErr.Param)
+	}
+	if imageErr.Error() != "GIF output is not enabled for the model 'gpt-image-2-codex'." {
+		t.Fatal("upstream message must reach the client unchanged:", imageErr.Error())
+	}
+	if imageRetryable(imageErr) {
+		t.Fatal("an invalid request must not be retried on another account")
+	}
+	// A 400 that does not blame the request stays a retryable upstream failure.
+	other := newImageError(&chatgpt.UpstreamHTTPError{Context: "/backend-api/codex/responses", StatusCode: http.StatusBadRequest, Body: `{"error":{"message":"account suspended","type":"account_error"}}`})
+	if other.Status != http.StatusServiceUnavailable || !imageRetryable(other) {
+		t.Fatalf("status=%d retryable=%v", other.Status, imageRetryable(other))
 	}
 }

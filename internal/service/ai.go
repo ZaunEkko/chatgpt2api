@@ -53,17 +53,22 @@ type ImageRequest struct {
 	Size           string
 	Quality        string
 	ResponseFormat string
-	Output         chatgpt.ImageOutput
-	BaseURL        string
-	Stream         bool
-	HistoryID      *int64
-	TurnID         *int64
-	Images         [][]byte
-	ImageNames     []string
-	ImageMIMEs     []string
-	Masks          [][]byte
-	MaskNames      []string
-	MaskMIMEs      []string
+	Options        chatgpt.ImageOptions
+	// AutoModel records that the caller left the model to the service, so it
+	// may pick another image model when the requested output needs one.
+	AutoModel bool
+	// OnPartial streams previews: index is the image position in the batch.
+	OnPartial  func(index int, partialIndex int, data []byte)
+	BaseURL    string
+	Stream     bool
+	HistoryID  *int64
+	TurnID     *int64
+	Images     [][]byte
+	ImageNames []string
+	ImageMIMEs []string
+	Masks      [][]byte
+	MaskNames  []string
+	MaskMIMEs  []string
 }
 type ImageResult struct {
 	Index         int
@@ -335,13 +340,23 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	var reportedModel, reportedSize string
 	conversationID := ""
 	if codex {
+		options := request.Options
+		// Codex takes a real mask; only the web route needs the alpha composite.
+		if len(request.Masks) > 0 && len(request.Images) > 0 {
+			options.Mask = request.Masks[0]
+		}
+		if request.OnPartial != nil && options.PartialImages > 0 {
+			options.OnPartial = func(partial int, preview []byte) { request.OnPartial(index, partial, preview) }
+		} else {
+			options.PartialImages = 0
+		}
 		encoded := make([]string, 0, len(request.Images))
 		for _, image := range request.Images {
 			encoded = append(encoded, base64.StdEncoding.EncodeToString(image))
 		}
 		callLog.Add("请求 Codex 图片生成", map[string]any{"position": index})
 		var image *chatgpt.CodexImage
-		image, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"), request.Output)
+		image, err = chatgpt.NewCodexAPI(token, chatgpt.CodexBaseURL, account.Proxy, s.proxy).WithAccountID(account.AccountID).StartImageGen(ctx, request.Prompt, controller, toolModel, encoded, defaultString(request.Size, "2048x2048"), defaultString(request.Quality, "auto"), options)
 		if err == nil {
 			data, reportedModel, reportedSize = image.Data, image.Model, image.Size
 			callLog.Add("Codex 图片生成完成", map[string]any{"position": index, "requested_model": toolModel, "upstream_model": reportedModel, "upstream_size": reportedSize})
@@ -349,13 +364,13 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 	} else {
 		client := chatgpt.NewOpenAIBackendAPI(token, account.Proxy, s.proxy, s.config).WithAccountID(account.AccountID)
 		callLog.Add("请求上游对话", map[string]any{"position": index, "model": webModel})
-		if (request.Output.Format != "" && request.Output.Format != "png") || request.Output.Background == "transparent" {
-			// The web route cannot choose an encoding or background; say so
+		if request.Options.Format == "gif" || request.Options.Background == "transparent" {
+			// The web route cannot animate or cut out a background; say so
 			// instead of pretending, and report the real format below.
-			callLog.Add("网页线路不支持指定输出格式和背景，按上游原图返回", map[string]any{"position": index, "output_format": request.Output.Format, "background": request.Output.Background})
+			callLog.Add("网页线路无法生成 GIF 或透明背景，按上游原图返回", map[string]any{"position": index, "output_format": request.Options.Format, "background": request.Options.Background})
 		}
 		content := []any{map[string]any{"type": "text", "text": imagePrompt(request.Prompt, request.Size, request.Quality)}}
-		for imageIndex, image := range request.Images {
+		for imageIndex, image := range applyMasks(request.Images, request.Masks) {
 			content = append(content, map[string]any{"type": "image", "data": image, "name": imageValue(request.ImageNames, imageIndex, "image.png"), "mime": imageValue(request.ImageMIMEs, imageIndex, "image/png")})
 		}
 		message := map[string]any{"role": "user", "content": content}
@@ -394,6 +409,10 @@ func (s *AIService) generateImage(ctx context.Context, request ImageRequest, cal
 		imageErr.ConversationID, imageErr.AccountEmail = conversationID, email
 		return ImageResult{}, imageRetryable(imageErr), imageErr
 	}
+	if converted, ok := conformImageFormat(data, request.Options); ok {
+		callLog.Add("上游未按要求的格式返回，已在本地转码", map[string]any{"position": index, "from": ImageFormat(data), "output_format": request.Options.Format})
+		data = converted
+	}
 	stored, err := s.images.saveGenerated(ctx, data, request.BaseURL, callLog.identity, request.ticket.day)
 	if err != nil {
 		imageErr := newImageError(err)
@@ -418,10 +437,19 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		}
 	}()
 	if request.Model == "" || request.Model == "auto" {
+		request.AutoModel = true
 		var err error
 		request.Model, err = s.ResolveModel(ctx, callLog.identity, request.Model, true)
 		if err != nil {
 			return nil, err
+		}
+	}
+	// Only the native variants animate. Never override a model the caller named.
+	if request.AutoModel && request.Options.Format == "gif" && !chatgpt.IsNativeImageVariant(request.Model) {
+		if native := s.gifModel(ctx, callLog.identity); native != "" {
+			callLog.Add("GIF 需要原生图片接口，已改用 "+native, map[string]any{"from": request.Model, "model": native})
+			callLog.Update(map[string]any{"model": native})
+			request.Model = native
 		}
 	}
 	if !callLog.identity.Permits(request.Model) || slices.Contains(s.config.DisabledModels, CanonicalModel(request.Model)) {
@@ -447,7 +475,6 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 		}
 	}
 	slots := make(chan struct{}, request.ticket.slots)
-	request.Images = applyMasks(request.Images, request.Masks)
 	results := make([]ImageResult, request.Count)
 	errs := make(chan error, request.Count)
 	var wait sync.WaitGroup
@@ -503,6 +530,25 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 	return results, nil
 }
 
+// gifModel picks the newest native image variant this identity may call,
+// since only those return animated GIF.
+func (s *AIService) gifModel(ctx context.Context, id Identity) string {
+	ids, err := s.catalog.Visible(ctx, id, false)
+	if err != nil {
+		return ""
+	}
+	variants := chatgpt.NativeImageVariants()
+	// The list runs oldest first in flare, sunburst pairs: newest version first.
+	for i := len(variants) - 2; i >= 0; i -= 2 {
+		for _, candidate := range variants[i : i+2] {
+			if slices.Contains(ids, candidate) && id.Permits(candidate) && !slices.Contains(s.config.DisabledModels, CanonicalModel(candidate)) {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
 func (s *AIService) IsImageModel(model string) bool {
 	return IsImageModel(model)
 }
@@ -530,12 +576,52 @@ func newImageError(err error) *ImageError {
 	if strings.Contains(message, "content policy") || strings.Contains(message, "content_policy") || strings.Contains(message, "safety policy") {
 		return &ImageError{Err: err, Status: 400, Type: "invalid_request_error", Code: "content_policy_violation"}
 	}
-	return &ImageError{Err: err, Status: 502, Type: "server_error", Code: "upstream_error"}
+	if errors.As(err, &upstreamErr) {
+		if rejected := upstreamRequestError(upstreamErr); rejected != nil {
+			return rejected
+		}
+	}
+	// 503 rather than 502: Cloudflare replaces an origin 502 body with its own
+	// error page, which would hide this message from API clients.
+	return &ImageError{Err: err, Status: http.StatusServiceUnavailable, Type: "server_error", Code: "upstream_error"}
+}
+
+// upstreamRequestError turns an upstream 400/422 that blames the request
+// itself (an unsupported option, a bad value) into a 400 carrying the
+// upstream message, so the caller can fix the request instead of retrying.
+func upstreamRequestError(err *chatgpt.UpstreamHTTPError) *ImageError {
+	if err.StatusCode != http.StatusBadRequest && err.StatusCode != http.StatusUnprocessableEntity {
+		return nil
+	}
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+			Code    any    `json:"code"`
+			Param   any    `json:"param"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(err.Body), &body) != nil || strings.TrimSpace(body.Error.Message) == "" {
+		return nil
+	}
+	kind := strings.ToLower(body.Error.Type)
+	code, _ := body.Error.Code.(string)
+	switch {
+	case strings.Contains(kind, "user_error"), kind == "invalid_request_error":
+	case code == "invalid_value", code == "unsupported_value", code == "unknown_parameter", code == "invalid_parameter":
+	default:
+		return nil
+	}
+	if code == "" {
+		code = "invalid_request"
+	}
+	return &ImageError{Err: errors.New(body.Error.Message), Status: http.StatusBadRequest, Type: "invalid_request_error", Code: code, Param: body.Error.Param}
 }
 
 // imageRetryable 判断换账号重试是否有意义：内容违规和上游准备参数被拒绝都与账号无关。
 func imageRetryable(err *ImageError) bool {
-	return err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "image_model_mismatch"
+	// Another account cannot fix a request the upstream rejected as invalid.
+	return err.Status != http.StatusBadRequest && err.Code != "content_policy_violation" && err.Code != "upstream_prepare_rejected" && err.Code != "image_model_mismatch"
 }
 
 func imageValue(values []string, index int, fallback string) string {
