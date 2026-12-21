@@ -12,6 +12,16 @@
   <p><a href="#快速开始">快速开始</a> · <a href="docs/api.md">API 示例</a> · <a href="docs/deployment.md">部署与更新</a> · <a href="CHANGELOG.md">更新记录</a></p>
 </div>
 
+<p align="center">
+  <img src="docs/media/studio-image.gif" width="880" alt="创作台生图：选择 gpt-image-2.6-sunburst，设为高质量和 16:9，生成雨夜霓虹街头的橘猫并打开大图">
+  <br><sub>生图：选择模型、质量和比例，一句话生成</sub>
+</p>
+
+<p align="center">
+  <img src="docs/media/studio-chat.gif" width="880" alt="创作台聊天：用 gpt-6.3-astra 生成 PNG、JPEG、WebP、GIF 的对比表格">
+  <br><sub>聊天：支持思考、联网搜索和 Markdown 表格</sub>
+</p>
+
 ---
 
 ## 快速开始
