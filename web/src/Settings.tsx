@@ -11,6 +11,7 @@ const groups: Record<string, Record<string, string>> = {
     image_codex_model: 'Codex 主模型',
     image_codex_image_model: 'Codex 线路默认画图模型',
     global_system_prompt: '全局附加指令',
+    landing_page: '公开首页',
   },
   账号维护: {
     refresh_account_interval_minute: '账号刷新间隔（分钟）',
@@ -87,6 +88,7 @@ const hint: Record<string, string> = {
   image_codex_image_model: '全站默认不可用或未指定时，优先使用此项。',
   base_url: '生成结果的地址前缀，例如 https://example.com',
   global_system_prompt: '作为系统指令添加到每次对话前。',
+  landing_page: '开启后，未登录访问首页时显示站点介绍和登录入口，不展示任何账号或图片数据。关闭时直接显示登录。',
   image_account_retries: '不适用于内容违规。0 表示不重试。',
   image_account_concurrency: '每个上游账号同时生成的图片数，默认 3，填 0 按 1 计算。网页与 API 共用，实际并发还受密钥和上游限制。',
 }

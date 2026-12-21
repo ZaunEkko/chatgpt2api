@@ -28,15 +28,26 @@ type Config struct {
 	ProxyRuntime   ProxyRuntime    `yaml:"proxy_runtime" json:"proxy_runtime"`
 	Cache          CacheSettings   `yaml:"chat_completion_cache" json:"chat_completion_cache"`
 	MaxUploadMB    int64           `yaml:"max_upload_mb" json:"max_upload_mb"`
-	Port           string          `yaml:"-" json:"-"`
-	Bind           string          `yaml:"-" json:"-"`
-	Version        string          `yaml:"-" json:"-"`
-	path           string
-	raw            map[string]any
-	mu             sync.RWMutex
+	// LandingPage shows a public introduction at / to visitors who are not
+	// signed in. Off by default: a private deployment opens on the login form.
+	LandingPage bool   `yaml:"landing_page" json:"landing_page"`
+	Port        string `yaml:"-" json:"-"`
+	Bind        string `yaml:"-" json:"-"`
+	Version     string `yaml:"-" json:"-"`
+	path        string
+	raw         map[string]any
+	mu          sync.RWMutex
 }
 
 var ErrRetention = errors.New("图片保留天数须为非负整数，填 0 表示永久保留")
+
+// Landing reports whether visitors who are not signed in see the public
+// introduction page.
+func (c *Config) Landing() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.LandingPage
+}
 
 func (c *Config) RetentionDays() int {
 	c.mu.RLock()
@@ -282,6 +293,7 @@ func (c *Config) Update(values map[string]any) (map[string]any, error) {
 		c.BaseURL = strings.TrimRight(value, "/")
 	}
 	c.DisabledModels = current.DisabledModels
+	c.LandingPage = current.LandingPage
 	c.ImageModelName = current.ImageModelName
 	if current.MaxUploadMB > 0 {
 		c.MaxUploadMB = current.MaxUploadMB
@@ -298,6 +310,7 @@ func (c *Config) publicLocked() map[string]any {
 	result["image_model_name"] = c.ImageModelName
 	result["default_upstream_model_name"] = c.DefaultModel
 	result["default_thinking_effort"] = c.ThinkingEffort
+	result["landing_page"] = c.LandingPage
 	result["image_retention_days"] = c.Image.RetentionDays
 	result["image_poll_timeout_secs"] = c.Image.PollTimeoutSeconds
 	result["image_poll_interval_secs"] = c.Image.PollIntervalSeconds

@@ -38,3 +38,22 @@ func TestLoadBind(t *testing.T) {
 		t.Fatalf("Load error = %v, want hint about PORT", err)
 	}
 }
+
+func TestLandingPageIsOptIn(t *testing.T) {
+	t.Setenv("CHATGPT2API_AUTH_KEY", "test-admin")
+	file := filepath.Join(t.TempDir(), "config.yaml")
+	cfg, err := Load(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Landing() || cfg.Public()["landing_page"] != false {
+		t.Fatal("a new deployment must open on the login form")
+	}
+	if result, err := cfg.Update(map[string]any{"landing_page": true}); err != nil || result["landing_page"] != true || !cfg.Landing() {
+		t.Fatal("landing page not enabled", err, result["landing_page"])
+	}
+	reloaded, err := Load(file)
+	if err != nil || !reloaded.Landing() {
+		t.Fatal("landing page setting not saved", err)
+	}
+}

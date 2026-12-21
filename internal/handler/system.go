@@ -23,6 +23,11 @@ func NewSystemHandler(config *config.Config, proxy *service.ProxyService, catalo
 
 func (h *SystemHandler) RegisterVersion(router *gin.Engine) {
 	router.GET("/version", h.version)
+	// Public: the web app reads it before sign-in to choose landing or login.
+	router.GET("/site", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, gin.H{"landing_page": h.config.Landing(), "version": h.config.Version})
+	})
 	router.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok", "version": h.config.Version}) })
 }
 

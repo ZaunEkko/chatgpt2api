@@ -21,6 +21,7 @@ import {
 import { session, login, renew, broadcastLogout, api, notice, report, sleep, type Session } from './api'
 import { Modal, Icon } from './ui'
 import Releases from './Releases'
+import { entry, afterLogin } from './site'
 import brand from '../brand.png'
 import './style.css'
 
@@ -36,6 +37,7 @@ const pages = {
   monitor: lazy(() => import('./Monitor')),
 }
 type Page = keyof typeof pages
+const Landing = lazy(() => import('./Landing'))
 const nav: [Page, string, typeof Menu][] = [
   ['chat', '创作台', MessageSquare],
   ['overview', '概览', LayoutDashboard],
@@ -47,10 +49,13 @@ const nav: [Page, string, typeof Menu][] = [
   ['settings', '设置', Settings],
   ['docs', 'API', BookOpen],
 ]
-function Login() {
+function Login({ next }: { next: string }) {
   const [key, set] = useState(''),
     [error, fail] = useState(''),
     [busy, wait] = useState(false)
+  useEffect(() => {
+    document.title = '登录 · chatgpt2api'
+  }, [])
   return (
     <main className="login">
       <form
@@ -60,7 +65,7 @@ function Login() {
           wait(true)
           try {
             await login(key.trim())
-            location.replace('/chat')
+            location.replace(next)
           } catch (err) {
             fail((err as Error).message)
             wait(false)
@@ -328,6 +333,8 @@ function Workspace({ user }: { user: Session }) {
 }
 function App() {
   const [user, set] = useState<Session | null>(),
+    [site, setSite] = useState<{ landing_page: boolean; version: string }>(),
+    [path, go] = useState(location.pathname),
     [message, msg] = useState('')
   useEffect(() => {
     let timer: number
@@ -346,11 +353,35 @@ function App() {
           set(null)
         })
     else set(null)
-    return () => removeEventListener('notice', listen)
+    // Without the flag, keep the private behavior and show the login form.
+    fetch('/site')
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then(setSite)
+      .catch(() => setSite({ landing_page: false, version: '' }))
+    const pop = () => go(location.pathname)
+    addEventListener('popstate', pop)
+    return () => {
+      removeEventListener('notice', listen)
+      removeEventListener('popstate', pop)
+    }
   }, [])
+  function openLogin() {
+    history.pushState({}, '', '/login')
+    go('/login')
+  }
   return (
     <>
-      {user ? <Workspace user={user} /> : user === null ? <Login /> : null}
+      {user ? (
+        <Workspace user={user} />
+      ) : user === null && site ? (
+        entry(path, site.landing_page) === 'landing' ? (
+          <Suspense fallback={null}>
+            <Landing version={site.version} onLogin={openLogin} />
+          </Suspense>
+        ) : (
+          <Login next={afterLogin(path)} />
+        )
+      ) : null}
       {message &&
         createPortal(
           <button role="status" className="toast" onClick={() => msg('')}>

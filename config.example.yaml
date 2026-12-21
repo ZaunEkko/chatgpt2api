@@ -22,6 +22,9 @@ default_thinking_effort: auto
 # 单次请求体大小上限（MB），超出直接拒绝
 max_upload_mb: 50
 
+# 未登录访问首页时显示公开介绍页，关闭时直接显示登录
+landing_page: false
+
 # 账号与 Token 配置
 account:
   # 账号刷新间隔（分钟）

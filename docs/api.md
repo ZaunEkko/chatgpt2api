@@ -81,7 +81,7 @@ curl -fsS "$BASE/v1/images/generations" \
 
 批量任务先预留 `n` 张额度，按并发上限分批执行。部分成功时，响应中 `partial: true`、`failed_count` 表示失败张数，`data` 只包含成功项，`index` 为从 0 开始的原始位置。例如请求 3 张，返回下标 0、2，表示第 2 张失败，实际扣 2 张。请勿重复提交整个批次。API 改图不会在历史中保存上传的原始文件，重试需重新提供参考图。
 
-设置 `stream: true` 和 `partial_images` 后，响应为事件流。每张图先发送 `image_generation.partial_image`（改图为 `image_edit.partial_image`）预览事件，字段有 `index`（第几张）、`partial_image_index` 和 `b64_json`；完成时发送 `image_generation.completed`，内容与 `data` 中对应项相同。最后仍发送 `object` 为 `image.generation.result` 的汇总事件和 `data: [DONE]`，旧客户端无需修改。流开始后出错时，以 `event: error` 发送与普通响应相同的 `error` 对象。只有 Codex 线路会发送预览；其他线路省略预览，直接返回结果。
+设置 `stream: true` 和 `partial_images` 后，响应为事件流。每张图先发送 `image_generation.partial_image`（改图为 `image_edit.partial_image`）预览事件，字段有 `index`（第几张）、`partial_image_index` 和 `b64_json`；完成时发送 `image_generation.completed`，内容与 `data` 中对应项相同。最后仍发送 `object` 为 `image.generation.result` 的汇总事件和 `data: [DONE]`，旧客户端无需修改。流开始后出错时，以 `event: error` 发送与普通响应相同的 `error` 对象。预览需要上游支持：目前 Codex 上游不发送预览事件，其他线路也没有预览，此时直接返回结果。
 
 编辑图片使用表单提交。把 `input.png` 换成自己的参考图。需要多张参考图时可重复使用 `image` 字段。
 
