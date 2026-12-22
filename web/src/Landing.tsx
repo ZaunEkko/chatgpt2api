@@ -3,7 +3,7 @@ import { ArrowRight, AudioLines, Braces, Copy, Github, ImagePlus, MessageSquare,
 import { notice, report } from './api'
 import { Icon } from './ui'
 import { imageExample } from './site'
-import brand from '../brand.png'
+import brand from './logo.png'
 import demo from './landing-demo.webp'
 
 const repository = 'https://github.com/ZaunEkko/chatgpt2api'

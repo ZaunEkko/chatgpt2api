@@ -22,7 +22,7 @@ import { session, login, renew, broadcastLogout, api, notice, report, sleep, typ
 import { Modal, Icon } from './ui'
 import Releases from './Releases'
 import { entry, afterLogin } from './site'
-import brand from '../brand.png'
+import brand from './logo.png'
 import './style.css'
 
 const pages = {

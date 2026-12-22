@@ -19,6 +19,5 @@ internal/**/*_test.go
 !web/tsconfig.json
 !web/src/
 !web/src/**
-!web/brand.png
 web/node_modules/
 web/dist/

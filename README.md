@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="web/brand.png" width="92" height="92" alt="ChatGPT2API">
+  <img src="web/src/logo.png" width="92" height="92" alt="ChatGPT2API">
   <h1>ChatGPT2API</h1>
   <p><strong>自托管的 AI 创作台与 OpenAI 兼容 API</strong></p>
   <p>在浏览器里聊天、画图、转写录音。用同一把个人密钥，把这些能力接入自己的应用。</p>

@@ -25,7 +25,7 @@ import { studioAsset, settingsKey, preferred, imageLabel, type Model } from './m
 import { Icon, Select, Tabs, Preview, Modal } from './ui'
 import { imagePlan, imagePayload, type Batch } from './imagePlan'
 import { Parameters, RecordAudio, initial, type Params } from './Composer'
-import brand from '../brand.png'
+import brand from './logo.png'
 type Mode = 'chat' | 'image' | 'speech' | 'transcription'
 type Ref = { name: string; url: string }
 type Turn = {
