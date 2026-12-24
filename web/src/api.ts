@@ -14,7 +14,10 @@ export const broadcastLogout = () => {
   location.replace('/login')
 }
 export async function login(key: string) {
-  const res = await fetch('/auth/login', { method: 'POST', headers: { Authorization: 'Bearer ' + key } })
+  const res = await fetch('/auth/login', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key },
+  })
   if (!res.ok) throw new Error(res.status === 401 ? '密钥无效或已停用' : '登录失败，请重试')
   const { role, name, subject_id } = await res.json()
   const user: Session = { key, role, name, subjectId: subject_id }
@@ -33,11 +36,13 @@ export async function request(
   body?: unknown,
   method = body === undefined ? 'GET' : 'POST',
   retry = true,
+  signal?: AbortSignal,
 ): Promise<Response> {
   const key = session()?.key
   const form = body instanceof FormData
   const res = await fetch(path, {
     method,
+    signal,
     headers: {
       ...(key ? { Authorization: 'Bearer ' + key } : {}),
       ...(!form && body !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -47,7 +52,7 @@ export async function request(
   if (res.status === 401 && key && session()?.key === key) {
     if (retry && res.headers.get('X-Studio-Login') === 'required') {
       await renew(key)
-      return request(path, body, method, false)
+      return request(path, body, method, false, signal)
     }
     broadcastLogout()
   }
@@ -61,29 +66,52 @@ export async function api<T = Record<string, any>>(
   path: string,
   body?: unknown,
   method?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
-  return (await request(path, body, method)).json()
+  return (await request(path, body, method, true, signal)).json()
 }
-export async function respond(body: unknown, delta: (v: string) => void, stage: (value: string) => void) {
-  const res = await request('/api/studio/responses', body)
-  if (!res.body) throw new Error('没有收到模型回复')
-  const reader = res.body
-    .pipeThrough(new TextDecoderStream())
-    .pipeThrough(new EventSourceParserStream())
-    .getReader()
+export async function respond(
+  body: unknown,
+  delta: (v: string) => void,
+  stage: (value: string) => void,
+  controller = new AbortController(),
+  accepted?: (id: number) => void,
+) {
+  let timer: ReturnType<typeof setTimeout>
+  const arm = (ms: number, message: string) => {
+    clearTimeout(timer)
+    timer = setTimeout(() => controller.abort(new Error(message)), ms)
+  }
+  arm(45000, '等待服务端确认超时，请刷新记录核对后再试。')
   try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done || value.data === '[DONE]') throw new Error('回复中断，未收到完成信号。')
-      const e = JSON.parse(value.data)
-      if (e.error) throw new Error(e.error.message || '对话中断')
-      if (e.type === 'response.created') stage('正在思考')
-      if (e.type === 'response.web_search_call.in_progress') stage('正在联网搜索')
-      if (e.type === 'response.output_text.delta') delta(e.delta)
-      if (e.type === 'response.completed') return
+    const res = await request('/api/studio/responses', body, 'POST', true, controller.signal)
+    const id = Number(res.headers.get('X-Studio-Conversation'))
+    if (id > 0) accepted?.(id)
+    if (!res.body) throw new Error('没有收到模型回复')
+    const reader = res.body
+      .pipeThrough(new TextDecoderStream())
+      .pipeThrough(new EventSourceParserStream())
+      .getReader()
+    try {
+      while (true) {
+        arm(150000, '长时间未收到回复，已停止等待。')
+        const { done, value } = await reader.read()
+        if (done || value.data === '[DONE]') throw new Error('回复中断，未收到完成信号。')
+        const e = JSON.parse(value.data)
+        if (e.error) throw new Error(e.error.message || '对话中断')
+        if (e.type === 'response.created') stage('正在思考')
+        if (e.type === 'response.web_search_call.in_progress') stage('正在联网搜索')
+        if (e.type === 'response.output_text.delta') delta(e.delta)
+        if (e.type === 'response.completed') return
+      }
+    } finally {
+      void reader.cancel().catch(() => {})
     }
+  } catch (e) {
+    if (controller.signal.aborted) throw controller.signal.reason
+    throw e
   } finally {
-    await reader.cancel().catch(() => {})
+    clearTimeout(timer!)
   }
 }
 export const formatDate = (time: string) => (time ? new Date(time).toLocaleString('sv-SE') : '—')

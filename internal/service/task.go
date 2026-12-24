@@ -50,7 +50,17 @@ func (s *TaskService) ResolveModel(ctx context.Context, id Identity, name string
 	return s.ai.ResolveModel(ctx, id, name, image)
 }
 
-func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, request ImageRequest, historyID *int64, turnID *int64, kind string) (repository.Task, error) {
+func (s *TaskService) StartImageLog(identity Identity, endpoint, kind string) *CallLog {
+	return s.ai.logs.NewCallLog(identity, endpoint, "", kind+" ", "", time.Now())
+}
+
+func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, request ImageRequest, historyID *int64, turnID *int64, kind string, callLog *CallLog) (_ repository.Task, failure error) {
+	callLog.SetRequest(request.Model, request.DisplayPrompt())
+	defer func() {
+		if failure != nil {
+			callLog.Save("提交失败", "failed", map[string]any{"error": failure.Error()})
+		}
+	}()
 	if err := request.ValidatePrompts(); err != nil {
 		return repository.Task{}, err
 	}
@@ -59,6 +69,10 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 		return repository.Task{}, err
 	}
 	request.Model = model
+	if request.Studio != nil && request.Studio.Image != nil {
+		request.Studio.Image["model"] = model
+	}
+	callLog.Update(map[string]any{"model": model})
 	active, err := s.repo.CountActiveTasks(ctx, identity.ID)
 	if err != nil {
 		return repository.Task{}, err
@@ -81,22 +95,23 @@ func (s *TaskService) SubmitImage(ctx context.Context, identity Identity, reques
 	}()
 	prompt := request.DisplayPrompt()
 	taskTitle := title(prompt)
-	if historyID != nil {
+	if historyID != nil && request.Studio == nil {
 		if history, err := s.repo.Task(ctx, identity.ID, *historyID); err == nil {
 			taskTitle = history.Title
 		}
 	}
 	now := time.Now().UTC()
 	item := repository.Task{OwnerID: identity.ID, HistoryID: historyID, TurnID: turnID, Title: taskTitle, Type: kind, Status: "queued", Prompt: prompt, Model: request.Model, Size: request.Size, Quality: request.Quality, OutputCount: request.Count, BaseURL: request.BaseURL, CreatedAt: now, UpdatedAt: now}
-	item, err = s.repo.EnqueueTask(ctx, item)
+	item, err = s.repo.EnqueueStudioTask(ctx, item, request.Studio)
 	if err == nil {
 		queued = true
-		go s.runImage(identity, item, request)
+		go s.runImage(identity, item, request, callLog)
 	}
 	return item, err
 }
 
-func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest) {
+func (s *TaskService) runImage(identity Identity, task repository.Task, request ImageRequest, callLog *CallLog) {
+	defer callLog.Close()
 	ctx := context.Background()
 	now := time.Now().UTC()
 	task.Status, task.Progress, task.StartedAt, task.UpdatedAt = "running", "", &now, now
@@ -107,7 +122,6 @@ func (s *TaskService) runImage(identity Identity, task repository.Task, request 
 		return
 	}
 	started := time.Now()
-	callLog := s.ai.logs.NewCallLog(identity, map[string]string{"image_generation": "/api/tasks/image-generation", "image_edit": "/api/tasks/image-edit"}[task.Type], task.Model, task.Type+" ", task.Prompt, started)
 	var results []ImageResult
 	var err error
 	if identity.Role != "admin" {
@@ -165,8 +179,7 @@ func (s *TaskService) failTask(ctx context.Context, task repository.Task, messag
 	task.Status, task.Error, task.Progress = "error", message, ""
 	task.UpdatedAt, task.EndedAt = now, &now
 	if err := persistTask(func() error {
-		_, err := s.repo.SaveTask(ctx, task)
-		return err
+		return s.repo.FailTask(ctx, task)
 	}); err != nil {
 		log.Printf("save failed image task %d: %T", task.ID, err)
 	}

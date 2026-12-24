@@ -23,6 +23,7 @@ import (
 
 	"github.com/ZaunEkko/chatgpt2api/internal/config"
 	"github.com/ZaunEkko/chatgpt2api/internal/protocol"
+	"github.com/ZaunEkko/chatgpt2api/internal/repository"
 	chatgpt "github.com/ZaunEkko/chatgpt2api/internal/upstream"
 	"github.com/disintegration/imaging"
 )
@@ -45,6 +46,7 @@ type cachedProtocol struct {
 }
 
 type ImageRequest struct {
+	Studio         *repository.StudioTurn
 	ticket         *imageTicket
 	Prompt         string
 	Prompts        []string

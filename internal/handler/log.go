@@ -20,6 +20,7 @@ func (h *LogHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.POST("/logs/delete", h.deleteMany)
 }
 func (h *LogHandler) list(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	page, size := intQuery(c.Query("page"), 1), intQuery(c.Query("page_size"), 20)
 	page, size = max(page, 1), min(max(size, 1), 100)
 	items, total, err := h.service.List(c.Request.Context(), c.Query("start_date"), c.Query("end_date"), page, size)

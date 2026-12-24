@@ -9,10 +9,32 @@ import (
 	"github.com/ZaunEkko/chatgpt2api/internal/repository"
 )
 
-type ConversationService struct{ repo *repository.Repository }
+type ConversationService struct {
+	repo    *repository.Repository
+	started int64
+}
+
+// The streaming response may be disconnected by a page reload. Persist the
+// final state with a separate, bounded context even when the request is gone.
+func (s *ConversationService) BeginChat(ctx context.Context, owner, model string, t repository.StudioTurn) (int64, func(string, bool) error, error) {
+	token := NewID("chat_")
+	id, err := s.repo.BeginChat(ctx, owner, model, token, t)
+	if err != nil {
+		return 0, nil, err
+	}
+	return id, func(text string, interrupted bool) error {
+		if strings.TrimSpace(text) == "" {
+			text = "请求未完成：回复已中断，请重新发送。"
+			interrupted = true
+		}
+		save, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+		defer cancel()
+		return persistTask(func() error { return s.repo.FinishChat(save, owner, id, token, text, interrupted) })
+	}, nil
+}
 
 func NewConversationService(repo *repository.Repository) *ConversationService {
-	return &ConversationService{repo: repo}
+	return &ConversationService{repo: repo, started: time.Now().UnixMilli()}
 }
 
 func (s *ConversationService) RememberChat(ctx context.Context, owner, model string) {
@@ -22,7 +44,20 @@ func (s *ConversationService) List(ctx context.Context, ownerID string, conversa
 	return s.repo.Conversations(ctx, ownerID, conversationType)
 }
 func (s *ConversationService) Get(ctx context.Context, ownerID string, id int64) (repository.Conversation, error) {
-	return s.repo.Conversation(ctx, ownerID, id)
+	row, err := s.repo.Conversation(ctx, ownerID, id)
+	// A stream cannot outlive the serving process. Old pending placeholders
+	// must not keep a reopened conversation in a polling loop after a restart.
+	messages, _ := row.Messages.([]any)
+	for _, raw := range messages {
+		m, _ := raw.(map[string]any)
+		since, _ := m["pending_since"].(float64)
+		if m["pending_chat"] != nil && int64(since) < s.started {
+			delete(m, "pending_chat")
+			delete(m, "pending_since")
+			m["content"], m["interrupted"] = "请求未完成：服务已重启，请重新发送。", true
+		}
+	}
+	return row, err
 }
 func (s *ConversationService) Create(ctx context.Context, item repository.Conversation) (repository.Conversation, error) {
 	if item.Messages == nil {

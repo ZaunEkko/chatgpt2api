@@ -106,9 +106,19 @@ func (r *Repository) SaveTask(ctx context.Context, item Task) (Task, error) {
 
 // A queue entry is visible only once both identifiers have been assigned.
 func (r *Repository) EnqueueTask(ctx context.Context, item Task) (Task, error) {
+	return r.EnqueueStudioTask(ctx, item, nil)
+}
+
+func (r *Repository) EnqueueStudioTask(ctx context.Context, item Task, turn *StudioTurn) (Task, error) {
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Omit("Results").Create(&item).Error; err != nil {
 			return err
+		}
+		if turn != nil {
+			if err := turn.bindImage(tx, &item); err != nil {
+				return err
+			}
+			return tx.Model(&item).Select("HistoryID", "TurnID").Updates(&item).Error
 		}
 		if item.HistoryID != nil && item.TurnID != nil {
 			return nil
@@ -144,12 +154,40 @@ func (r *Repository) CompleteTask(ctx context.Context, task Task, items []TaskRe
 		for i := range batch {
 			batch[i].TaskID = task.ID
 		}
-		return tx.Create(&batch).Error
+		if err := tx.Create(&batch).Error; err != nil {
+			return err
+		}
+		return finishStudioImage(tx, task, batch)
+	})
+}
+
+func (r *Repository) FailTask(ctx context.Context, task Task) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if _, err := (&Repository{db: tx}).SaveTask(ctx, task); err != nil {
+			return err
+		}
+		return finishStudioImage(tx, task, nil)
 	})
 }
 
 func (r *Repository) FailRunningTasks(ctx context.Context, now time.Time) error {
-	return r.db.WithContext(ctx).Model(&Task{}).Where("status IN ?", []string{"queued", "running"}).Updates(map[string]any{"status": "error", "error": "服务已重启，未完成的任务已中断", "updated_at": now, "ended_at": now}).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var tasks []Task
+		if err := tx.Where("status IN ?", []string{"queued", "running"}).Find(&tasks).Error; err != nil {
+			return err
+		}
+		for _, task := range tasks {
+			task.Status, task.Error = "error", "服务已重启，未完成的任务已中断"
+			task.UpdatedAt, task.EndedAt = now, &now
+			if _, err := (&Repository{db: tx}).SaveTask(ctx, task); err != nil {
+				return err
+			}
+			if err := finishStudioImage(tx, task, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (r *Repository) DeleteFinishedTasksBefore(ctx context.Context, cutoff time.Time) error {

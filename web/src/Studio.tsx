@@ -20,8 +20,8 @@ import {
 } from 'lucide-react'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { api, request, respond, copy, report, asData, sleep, notice, type Session } from './api'
-import { studioAsset, settingsKey, preferred, imageLabel, type Model } from './models'
+import { api, request, respond, copy, report, asData, notice, type Session } from './api'
+import { studioAsset, previewUrl, settingsKey, preferred, imageLabel, type Model } from './models'
 import { Icon, Select, Tabs, Preview, Modal } from './ui'
 import { imagePlan, imagePayload, type Batch } from './imagePlan'
 import { Parameters, RecordAudio, initial, type Params } from './Composer'
@@ -49,10 +49,23 @@ type Part = {
   index?: number
   format?: string
 }
-type Message = { role: string; content: string | Part[]; image_turn?: Turn; interrupted?: boolean }
+type Message = {
+  role: string
+  content: string | Part[]
+  image_turn?: Turn
+  interrupted?: boolean
+  pending_chat?: string
+}
 type Row = { id: number; type: Mode; title: string; model?: string }
 type Entry = Row & { messages: Message[] }
-type Task = { id: number; status: string; error?: string; results: { url: string; position: number }[] }
+type Task = {
+  id: number
+  history_id: number
+  model?: string
+  status: string
+  error?: string
+  results: { url: string; position: number }[]
+}
 type Usage = {
   used: number
   reserved?: number
@@ -73,7 +86,12 @@ const render = (value: string) =>
   })
 const photo = (p: Part) =>
   studioAsset((p.type === 'image_url' ? p.image_url?.url : p.type === 'image_task' ? p.url : '') || '')
-const icons = { chat: MessageSquare, image: Image, speech: AudioLines, transcription: AudioLines }
+const icons = {
+  chat: MessageSquare,
+  image: Image,
+  speech: AudioLines,
+  transcription: AudioLines,
+}
 const titles = {
   chat: '今天想聊点什么？',
   image: '把想法变成画面',
@@ -98,6 +116,20 @@ function taskParts(task: Task, n: number): Part[] {
       error: url ? '' : task.error,
     }
   })
+}
+function updateImages(m: Message, tasks: Task[]): Message {
+  if (!parts(m).some(running)) return m
+  const content = parts(m).map((p) => {
+    if (!running(p)) return p
+    const task = tasks.find((t) => String(t.id) === p.task_id)
+    if (!task) return { ...p, status: 'error', error: '任务不存在或已过期' }
+    if (task.status === 'queued' || task.status === 'running') return p
+    const pos = parts(m)
+      .filter((x) => x.task_id === p.task_id)
+      .indexOf(p)
+    return { ...taskParts(task, pos + 1)[pos], index: p.index }
+  })
+  return { ...m, content }
 }
 function Waiting({ label }: { label: string }) {
   const [seconds, elapsed] = useState(0)
@@ -143,7 +175,7 @@ export default function Studio({ user }: { user: Session }) {
     upload = useRef<HTMLInputElement>(null),
     current = useRef<number | undefined>(undefined),
     alive = useRef(true),
-    watching = useRef(new Set<number>()),
+    chat = useRef<AbortController | null>(null),
     revision = useRef(0),
     selection = useRef(0),
     follow = useRef(true)
@@ -183,10 +215,17 @@ export default function Studio({ user }: { user: Session }) {
     think('')
     if (m === 'speech' || m === 'transcription') images([])
   }
+  const activeKey = 'studio:open:' + subject
+  function activate(id?: number) {
+    current.current = id
+    if (id) sessionStorage.setItem(activeKey, String(id))
+    else sessionStorage.removeItem(activeKey)
+  }
   async function refresh() {
     const id = ++revision.current
     const data = await api<Row[]>('/api/conversations')
     if (id === revision.current) rows(data)
+    return data
   }
   async function updateBudget() {
     budget(await api<Usage>(admin ? '/api/accounts/summary' : '/api/studio/usage'))
@@ -202,17 +241,48 @@ export default function Studio({ user }: { user: Session }) {
       ? (['chat', 'image', 'speech', 'transcription'] as Mode[]).find((m) => options(m, all).length) || 'chat'
       : mode
     change(next, all)
+    return all
   }
   useEffect(() => {
     alive.current = true
-    load(true).catch(report)
+    const saved = Number(sessionStorage.getItem(activeKey))
+    const version = selection.current
+    refresh().catch(report)
+    const loading = load(true)
+    if (saved) {
+      // Start reading the active conversation without waiting for the catalog.
+      const thread = api<Entry>('/api/conversations/' + saved, undefined, 'GET', AbortSignal.timeout(25000))
+      thread
+        .then((e) => {
+          if (!alive.current || selection.current !== version || current.current) return
+          activate(e.id)
+          show(e)
+        })
+        .catch(() => {})
+      Promise.all([loading, thread])
+        .then(([all, e]) => {
+          if (
+            !alive.current ||
+            !all ||
+            selection.current !== version + 1 ||
+            (current.current && current.current !== saved)
+          )
+            return
+          if (!current.current) {
+            activate(e.id)
+            show(e)
+          }
+          restoreMode(e, all)
+        })
+        .catch(report)
+    } else loading.catch(report)
     const sync = () => {
       if (!document.hidden) {
         refresh().catch(report)
         updateBudget().catch(report)
       }
     }
-    sync()
+    updateBudget().catch(report)
     const timer = setInterval(sync, 20000)
     window.addEventListener('focus', sync)
     return () => {
@@ -225,60 +295,90 @@ export default function Studio({ user }: { user: Session }) {
     if (follow.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [entry, busy])
   function display(e: Entry) {
-    if (current.current === e.id) show(e)
+    if (current.current !== e.id) return
+    // Keep any images resolved while a new reply was streaming.
+    const offset = entry?.messages.length ?? 0
+    show((prev) =>
+      prev?.id === e.id && e.messages.length > offset
+        ? { ...e, messages: [...prev.messages.slice(0, offset), ...e.messages.slice(offset)] }
+        : e,
+    )
   }
   async function save(e: Entry) {
     display(e)
     await api('/api/conversations/' + e.id, { messages: e.messages, model: e.model, type: e.type }, 'PATCH')
   }
-  async function poll(e: Entry) {
-    if (watching.current.has(e.id)) return
-    watching.current.add(e.id)
-    try {
-      while (alive.current) {
-        const ids = [
-          ...new Set(
-            e.messages
-              .flatMap(parts)
-              .filter(running)
-              .map((p) => p.task_id),
-          ),
-        ]
-        if (!ids.length) return e
-        await sleep(1800)
-        if (!alive.current) return
-        const { items } = await api<{ items: Task[] }>('/api/tasks?ids=' + ids.join(','))
-        e = {
-          ...e,
-          messages: e.messages.map((m) =>
-            !parts(m).some(running)
-              ? m
-              : {
-                  ...m,
-                  content: parts(m).map((p) => {
-                    if (!running(p)) return p
-                    const t = items.find((t) => String(t.id) === p.task_id)
-                    if (!t) return { ...p, status: 'error', error: '任务不存在或已过期' }
-                    const position = parts(m)
-                      .filter((i) => i.task_id === p.task_id)
-                      .indexOf(p)
-                    return { ...taskParts(t, position + 1)[position], index: p.index }
-                  }),
-                },
-          ),
+  const pendingIds = [
+    ...new Set(
+      entry?.messages
+        .flatMap(parts)
+        .filter(running)
+        .map((p) => p.task_id)
+        .filter(Boolean),
+    ),
+  ].join(',')
+  const pendingChat = entry?.messages.some((m) => m.pending_chat)
+  useEffect(() => {
+    const id = entry?.id
+    if (!id || (!pendingIds && !pendingChat)) return
+    let stopped = false,
+      timer: number,
+      failures = 0
+    const started = Date.now()
+    async function tick() {
+      try {
+        if (pendingChat && !busy) {
+          const latest = await api<Entry>(
+            '/api/conversations/' + id,
+            undefined,
+            'GET',
+            AbortSignal.timeout(15000),
+          )
+          if (!stopped && current.current === id) show(latest)
+        } else if (pendingIds) {
+          const { items } = await api<{ items: Task[] }>(
+            '/api/tasks?ids=' + pendingIds,
+            undefined,
+            'GET',
+            AbortSignal.timeout(15000),
+          )
+          if (stopped) return
+          if (
+            items.some((t) => t.status !== 'queued' && t.status !== 'running') ||
+            items.length !== pendingIds.split(',').length
+          ) {
+            updateBudget().catch(report)
+            const last = items.find((t) => t.status === 'success' || t.status === 'partial')
+            if (last?.model) remember('image', last.model)
+            show((prev) =>
+              prev && prev.id === id
+                ? { ...prev, messages: prev.messages.map((m) => updateImages(m, items)) }
+                : prev,
+            )
+          }
         }
-        await save(e)
+        failures = 0
+      } catch (e) {
+        if (!stopped && ++failures === 2) notice('暂时无法获取进度，正在重新连接。')
       }
-    } finally {
-      watching.current.delete(e.id)
-      updateBudget().catch(report)
+      if (stopped) return
+      if (Date.now() - started > 15 * 60_000) {
+        notice('进度更新已暂停，请重新打开记录查看结果。')
+        return
+      }
+      timer = window.setTimeout(tick, failures ? 5000 : 2000)
     }
-  }
-  async function select(row?: Row) {
+    timer = window.setTimeout(tick, 300)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
+  }, [entry?.id, pendingIds, pendingChat, busy])
+  async function select(row?: Row, all = catalog) {
     if (busy) return
     setWhole(false)
     selection.current++
-    current.current = row?.id
+    activate(row?.id)
     toggle(false)
     follow.current = true
     show(undefined)
@@ -290,31 +390,26 @@ export default function Studio({ user }: { user: Session }) {
       load().catch(report)
       return
     }
-    const e = await api<Entry>('/api/conversations/' + row.id)
+    const e = await api<Entry>('/api/conversations/' + row.id, undefined, 'GET', AbortSignal.timeout(25000))
     if (current.current !== e.id) return
+    restoreMode(e, all)
+    show(e)
+  }
+  function restoreMode(e: Entry, all: Model[]) {
     const last = e.messages.at(-1)?.image_turn
     const next = last ? 'image' : e.type
-    if (options(next).length) {
-      change(next)
+    if (options(next, all).length) {
+      change(next, all)
       const saved = last?.model || e.model
-      if (saved && options(next).some((m) => m.id === saved)) choose(saved)
+      if (saved && options(next, all).some((m) => m.id === saved)) choose(saved)
       if (last?.settings) set({ ...initial, ...last.settings })
-    }
-    show(e)
-    if (e.messages.some((m) => parts(m).some(running))) {
-      lock(true)
-      try {
-        await poll(e)
-      } finally {
-        lock(false)
-      }
     }
   }
   async function remove(row?: Row) {
     if (!confirm(row ? '确定删除这条创作记录？' : '清空全部创作记录？')) return
     await api('/api/conversations' + (row ? '/' + row.id : ''), undefined, 'DELETE')
     if (!row || current.current === row.id) {
-      current.current = undefined
+      activate()
       show(undefined)
     }
     await refresh()
@@ -336,8 +431,27 @@ export default function Studio({ user }: { user: Session }) {
     images(turn.references || [])
     set({ ...initial, ...turn.settings })
   }
-  async function generate(turn: Turn, retryIndex?: number) {
-    const { ratio, width, height, quality, format, background } = { ...initial, ...turn.settings }
+  function turnMeta(prompt: string) {
+    return {
+      id: entry?.id || 0,
+      offset: entry?.messages.length || 0,
+      title: (prompt || '图片提问').slice(0, 30),
+    }
+  }
+  async function generate(turn: Turn, retryIndex?: number, retryMessage?: number) {
+    const studio = {
+      ...turnMeta(turn.prompt),
+      prompt: turn.prompt,
+      settings: turn.settings,
+      retry_index: retryIndex,
+      retry_message: retryMessage,
+      references: turn.references.map((r) => (r.url.startsWith('/assets/') ? r.url : '')),
+    }
+    const signal = AbortSignal.timeout(90000)
+    const { ratio, width, height, quality, format, background } = {
+      ...initial,
+      ...turn.settings,
+    }
     const body = {
       model: turn.model,
       ...imagePayload(turn.prompt, turn.settings.count, turn.batch, retryIndex),
@@ -347,24 +461,26 @@ export default function Studio({ user }: { user: Session }) {
       ...(format !== 'png' && { output_format: format }),
       ...(background !== 'auto' && { background }),
     }
-    if (!turn.references.length) return api<Task>('/api/tasks/image-generation', body)
+    if (!turn.references.length)
+      return api<Task>('/api/tasks/image-generation', { ...body, studio }, 'POST', signal)
     const form = new FormData()
+    form.append('studio', JSON.stringify(studio))
     for (const [key, value] of Object.entries(body)) {
       if (Array.isArray(value)) value.forEach((item) => form.append(key, item))
       else form.append(key, String(value))
     }
     for (const ref of turn.references) {
-      const r = await fetch(studioAsset(ref.url))
+      const r = await fetch(studioAsset(ref.url), { signal })
       if (!r.ok) throw Error('无法读取参考图')
       form.append('image', await r.blob(), ref.name)
     }
-    return api<Task>('/api/tasks/image-edit', form)
+    return api<Task>('/api/tasks/image-edit', form, 'POST', signal)
   }
   async function retry(i: number, p: Part, turn: Turn) {
     if (!entry || busy) return
     lock(true)
     try {
-      const task = await generate(turn, p.index ?? 1)
+      const task = await generate(turn, p.index ?? 1, i)
       const next = {
         ...entry,
         messages: entry.messages.map((m, j) =>
@@ -376,17 +492,15 @@ export default function Studio({ user }: { user: Session }) {
               },
         ),
       }
-      await save(next)
-      const done = await poll(next)
-      if (done && parts(done.messages[i]).some((part) => part.task_id === String(task.id) && photo(part))) {
-        remember('image', turn.model)
-      }
+      display(next)
+      updateBudget().catch(report)
     } finally {
       lock(false)
     }
   }
   const enabled =
     !busy &&
+    !(audioMode && (pendingIds || pendingChat)) &&
     choices.some((m) => m.id === model) &&
     (trans ? !!audio : !!input.trim() || (!isImage && refs.length > 0)) &&
     (!isImage || params.ratio === 'auto' || (params.width > 0 && params.height > 0))
@@ -421,14 +535,34 @@ export default function Studio({ user }: { user: Session }) {
       : refs.length
         ? [
             { type: 'text', text: prompt },
-            ...refs.map((r) => ({ type: 'image_url', image_url: { url: r.url } })),
+            ...refs.map((r) => ({
+              type: 'image_url',
+              image_url: { url: r.url },
+            })),
           ]
         : prompt
     const question = { role: 'user', content }
-    const reply = (answer: Message) => ({ ...base!, messages: [...base!.messages, answer] })
+    const reply = (answer: Message) => ({
+      ...base!,
+      messages: [...base!.messages, answer],
+    })
     try {
-      if (entry) {
-        base = { ...entry, model, type: mode, messages: [...entry.messages, question] }
+      if (!audioMode) {
+        base = {
+          id: entry?.id || 0,
+          title: entry?.title || turnMeta(prompt).title,
+          model,
+          type: mode,
+          messages: [...(entry?.messages || []), question],
+        }
+        show(base)
+      } else if (entry) {
+        base = {
+          ...entry,
+          model,
+          type: mode,
+          messages: [...entry.messages, question],
+        }
         await save(base)
       } else {
         base = await api<Entry>('/api/conversations', {
@@ -438,22 +572,32 @@ export default function Studio({ user }: { user: Session }) {
           messages: [question],
           extra: {},
         })
-        current.current = base.id
+        activate(base.id)
         show(base)
         refresh().catch(report)
       }
       write('')
       images([])
       if (isImage) {
-        const turn = { model, prompt, batch, references: refs, settings: { ...params, count } }
+        const turn = {
+          model,
+          prompt,
+          batch,
+          references: refs,
+          settings: { ...params, count },
+        }
         const task = await generate(turn)
         submitted = true
         setWhole(false)
-        const record = reply({ role: 'assistant', content: taskParts(task, count), image_turn: turn })
-        await save(record)
-        updateBudget().catch(report)
-        const done = await poll(record)
-        if (done && parts(done.messages.at(-1)!).some(photo)) remember('image', model)
+        base.id = task.history_id
+        activate(base.id)
+        const record = reply({
+          role: 'assistant',
+          content: taskParts(task, count),
+          image_turn: turn,
+        })
+        display(record)
+        refresh().catch(report)
       } else if (trans) {
         const form = new FormData()
         form.append('file', audio!)
@@ -494,8 +638,11 @@ export default function Studio({ user }: { user: Session }) {
             continue
           context.push({ role: 'user', content: text(a) }, { role: 'assistant', content: b.content })
         }
+        const controller = new AbortController()
+        chat.current = controller
         await respond(
           {
+            studio: turnMeta(prompt),
             stream: true,
             model,
             input: [...context, question],
@@ -509,20 +656,40 @@ export default function Studio({ user }: { user: Session }) {
             display(answer())
           },
           setStage,
+          controller,
+          (id) => {
+            base!.id = id
+            activate(id)
+            submitted = true
+            display({ ...base! })
+            refresh().catch(report)
+          },
         )
         if (!result.trim()) throw Error('没有收到模型回复，请重试或切换模型。')
         setStage('')
         submitted = true
-        await save(answer())
+        display(answer())
         remember('chat', model)
       }
     } catch (e) {
       const err = (e as Error).message
-      if (submitted || !base) notice(err)
-      else if (result) {
-        await save(reply({ role: 'assistant', content: result, interrupted: true })).catch(report)
+      if (!audioMode) {
+        if (!submitted) {
+          show(entry)
+          write(prompt)
+          images(refs)
+          refresh().catch(report)
+        } else if (base)
+          display(
+            reply({
+              role: 'assistant',
+              content: result || '请求未完成：' + err,
+              interrupted: true,
+            }),
+          )
         notice(err)
-      } else {
+      } else if (!base) notice(err)
+      else {
         if (!trans) {
           write(prompt)
           images(refs)
@@ -530,6 +697,7 @@ export default function Studio({ user }: { user: Session }) {
         await save(reply({ role: 'assistant', content: '请求未完成：' + err })).catch(report)
       }
     } finally {
+      chat.current = null
       setStage('')
       lock(false)
       updateBudget().catch(report)
@@ -662,14 +830,26 @@ export default function Studio({ user }: { user: Session }) {
                                 )}
                                 <button
                                   className="image"
-                                  onClick={() => zoom({ images: pics, start: pics.indexOf(url) })}
+                                  onClick={() =>
+                                    zoom({
+                                      images: pics,
+                                      start: pics.indexOf(url),
+                                    })
+                                  }
                                 >
                                   <img
-                                    src={url}
+                                    src={previewUrl(url)}
                                     alt="图片"
                                     loading="lazy"
+                                    decoding="async"
+                                    onLoad={() => {
+                                      if (follow.current && scroll.current)
+                                        scroll.current.scrollTop = scroll.current.scrollHeight
+                                    }}
                                     onError={(e) => {
-                                      e.currentTarget.alt = '图片不可用或已清理'
+                                      if (e.currentTarget.getAttribute('src') !== url)
+                                        e.currentTarget.src = url
+                                      else e.currentTarget.alt = '图片不可用或已清理'
                                     }}
                                   />
                                 </button>
@@ -736,7 +916,13 @@ export default function Studio({ user }: { user: Session }) {
                         })}
                       </div>
                     )}
-                    {m.interrupted && <small>回复中断，以上为已收到的内容。</small>}
+                    {m.pending_chat && <Waiting label="正在获取回复" />}
+                    {m.interrupted && content && !content.startsWith('请求未完成') && (
+                      <small>回复中断，以上为已收到的内容。</small>
+                    )}
+                    {!busy && m.role === 'user' && entry.messages[i + 1]?.role !== 'assistant' && (
+                      <small>未收到这次请求的回复。</small>
+                    )}
                     {m.role === 'assistant' &&
                       content &&
                       !(stage === '正在回复' && i === entry.messages.length - 1) && (
@@ -776,7 +962,12 @@ export default function Studio({ user }: { user: Session }) {
             <div className="row wrap">
               {refs.map((r, i) => (
                 <div className="ref" key={i}>
-                  <img src={r.url} />
+                  <img
+                    src={previewUrl(r.url)}
+                    onError={(e) => {
+                      if (e.currentTarget.getAttribute('src') !== r.url) e.currentTarget.src = r.url
+                    }}
+                  />
                   <Icon label="移除" onClick={() => images(refs.filter((x) => x !== r))}>
                     <X />
                   </Icon>
@@ -951,14 +1142,24 @@ export default function Studio({ user }: { user: Session }) {
                 剩余 {Math.max(0, remaining)} {isImage ? '张' : '次'}
               </small>
             )}
-            <button
-              className="send primary"
-              title={trans ? '开始转写' : mismatch ? '确认生成数量' : '发送'}
-              disabled={!enabled}
-              onClick={() => send().catch(report)}
-            >
-              {trans ? '开始转写' : <ArrowUp />}
-            </button>
+            {busy && mode === 'chat' ? (
+              <button
+                className="send"
+                title="停止回复"
+                onClick={() => chat.current?.abort(new Error('已停止回复'))}
+              >
+                <X />
+              </button>
+            ) : (
+              <button
+                className="send primary"
+                title={trans ? '开始转写' : mismatch ? '确认生成数量' : '发送'}
+                disabled={!enabled}
+                onClick={() => send().catch(report)}
+              >
+                {trans ? '开始转写' : <ArrowUp />}
+              </button>
+            )}
           </div>
         </div>
       </div>

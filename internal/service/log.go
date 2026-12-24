@@ -45,20 +45,28 @@ func (s *LogService) NewCallLog(identity Identity, endpoint string, model string
 	stamp := started.Format("2006-01-02 15:04:05")
 	events := []map[string]any{{"time": stamp, "elapsed_ms": int64(0), "message": "调用已接收"}}
 	detail := map[string]any{"key_id": identity.ID, "key_name": identity.Name, "role": identity.Role, "endpoint": endpoint, "model": model, "started_at": stamp, "updated_at": stamp, "duration_ms": int64(0), "status": "running", "stage": "调用已接收", "events": events}
-	if requestText != "" {
-		value := []rune(requestText)
-		if len(value) > 1000 {
-			requestText = string(value[:999]) + "…"
-		}
-		detail["request_text"] = requestText
-	}
 	call := &CallLog{service: s, identity: identity, summary: summary, started: started, detail: detail, events: events}
+	call.SetRequest(model, requestText)
 	item, err := s.Create(context.Background(), summary+"调用已接收", detail)
 	if err == nil {
 		call.id = item.ID
 		s.active.Store(call.id, call)
+	} else {
+		log.Printf("create request log: %T", err)
 	}
 	return call
+}
+
+func (l *CallLog) SetRequest(model, text string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.detail["model"] = model
+	if text != "" {
+		if value := []rune(text); len(value) > 1000 {
+			text = string(value[:999]) + "…"
+		}
+		l.detail["request_text"] = text
+	}
 }
 
 func (l *CallLog) Add(message string, detail map[string]any) {
@@ -123,7 +131,13 @@ func (l *CallLog) Save(suffix string, status string, detail map[string]any) {
 
 func (l *CallLog) persist(summary string) {
 	if l.id != "" {
-		l.service.repo.UpdateLog(context.Background(), l.id, summary, l.detail)
+		if err := l.service.repo.UpdateLog(context.Background(), l.id, summary, l.detail); err != nil {
+			log.Printf("update request log: %T", err)
+		}
+	} else if l.finished {
+		if err := l.service.repo.SaveLog(context.Background(), repository.Log{ID: uuid.NewString()[:32], Time: l.started, Summary: summary, Detail: l.detail}); err != nil {
+			log.Printf("save request log: %T", err)
+		}
 	}
 }
 

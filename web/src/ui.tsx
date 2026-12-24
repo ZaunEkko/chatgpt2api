@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, type ReactNode, type ButtonHTMLAttributes, type FormEvent } from 'react'
 import { ChevronDown, Check, X, RefreshCw, ChevronLeft, ChevronRight, Download } from 'lucide-react'
 import { report } from './api'
+import { previewUrl } from './models'
 export function Icon({ label, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { label: string }) {
   return <button type="button" aria-label={label} title={label} className="icon" {...props} />
 }
@@ -253,12 +254,47 @@ export function Pager({
     </div>
   )
 }
+function PreviewFrame({
+  url,
+  zoom,
+  toggle,
+  placeholder,
+}: {
+  url: string
+  zoom: boolean
+  toggle: () => void
+  placeholder: string
+}) {
+  const [state, set] = useState<'loading' | 'ready' | 'failed'>('loading')
+  return (
+    <div className="preview">
+      {state !== 'ready' && placeholder !== url && (
+        <img className="quick-preview" src={placeholder} alt="预览" />
+      )}
+      <img
+        className={zoom ? 'zoom' : ''}
+        hidden={state !== 'ready'}
+        onClick={toggle}
+        src={url}
+        fetchPriority="high"
+        alt="原图"
+        onLoad={() => set('ready')}
+        onError={() => set('failed')}
+      />
+      {state !== 'ready' && (
+        <small role="status">{state === 'loading' ? '正在加载原图…' : '原图加载失败，请稍后重试。'}</small>
+      )}
+    </div>
+  )
+}
 export function Preview({
   images,
+  placeholders,
   start = 0,
   close,
 }: {
   images: string[]
+  placeholders?: string[]
   start?: number
   close: () => void
 }) {
@@ -270,9 +306,13 @@ export function Preview({
   }
   return (
     <Modal title={'图片 ' + (index + 1) + ' / ' + images.length} wide onClose={close}>
-      <div className="preview">
-        <img className={zoom ? 'zoom' : ''} onClick={() => toggle(!zoom)} src={images[index]} alt="预览" />
-      </div>
+      <PreviewFrame
+        key={images[index]}
+        url={images[index]}
+        placeholder={placeholders?.[index] || previewUrl(images[index])}
+        zoom={zoom}
+        toggle={() => toggle(!zoom)}
+      />
       <div className="row center">
         <Icon label="上一张" disabled={!index} onClick={() => move(-1)}>
           <ChevronLeft />

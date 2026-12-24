@@ -13,6 +13,8 @@ func (h *ImageHandler) RegisterAssets(engine *gin.Engine, api *gin.RouterGroup, 
 		ctx := c.Request.Context()
 		id := c.Param("asset")
 		var rel string
+		c.Header("Cache-Control", "private, no-store")
+		c.Header("Referrer-Policy", "no-referrer")
 		if c.GetHeader("Authorization") != "" || c.GetHeader("x-api-key") != "" || c.Query("sig") == "" {
 			viewer, err := assetViewer(c, auth)
 			if err != nil {
@@ -25,6 +27,10 @@ func (h *ImageHandler) RegisterAssets(engine *gin.Engine, api *gin.RouterGroup, 
 				return
 			}
 			rel = file.Path
+			// Always recheck access, including on conditional requests. A
+			// shared link must never outlive its expiry or revocation.
+			c.Header("Cache-Control", "private, no-cache")
+			c.Header("Vary", "Cookie, Authorization, X-Api-Key")
 		} else {
 			file, err := h.service.OpenLink(ctx, id, c.Request.URL.Query())
 			if err != nil {
@@ -34,8 +40,6 @@ func (h *ImageHandler) RegisterAssets(engine *gin.Engine, api *gin.RouterGroup, 
 			rel = file.Path
 		}
 		c.Params = append(c.Params, gin.Param{Key: "path", Value: rel})
-		c.Header("Cache-Control", "private, no-store")
-		c.Header("Referrer-Policy", "no-referrer")
 		if c.Query("thumbnail") == "true" {
 			h.thumbnail(c)
 			return
@@ -51,7 +55,8 @@ func (h *ImageHandler) RegisterAssets(engine *gin.Engine, api *gin.RouterGroup, 
 			c.AbortWithStatus(404)
 			return
 		}
-		c.Header("Cache-Control", "private, no-store")
+		c.Header("Cache-Control", "private, no-cache")
+		c.Header("Vary", "Cookie, Authorization, X-Api-Key")
 		c.Next()
 	}
 	engine.GET("/images/*path", gallery, h.image)

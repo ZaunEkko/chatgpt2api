@@ -1,13 +1,14 @@
 package handler
 
 import (
-	"time"
 	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
 	"github.com/ZaunEkko/chatgpt2api/internal/repository"
 	"github.com/ZaunEkko/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
-	"net/http"
-	"strconv"
 )
 
 type ConversationHandler struct{ service *service.ConversationService }
@@ -28,6 +29,7 @@ func (h *ConversationHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *ConversationHandler) list(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	conversationType := c.Query("type")
 	if conversationType != "" && !conversationTypes[conversationType] {
 		writeError(c, http.StatusUnprocessableEntity, errors.New("对话类型不正确"))
@@ -60,6 +62,7 @@ func (h *ConversationHandler) create(c *gin.Context) {
 }
 
 func (h *ConversationHandler) get(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	id, ok := conversationID(c)
 	if !ok {
 		return

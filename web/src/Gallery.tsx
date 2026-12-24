@@ -153,7 +153,12 @@ export default function Gallery() {
       {!items.length && <div className="empty">暂无图片</div>}
       <Pager {...{ n, page, total: items.length, setPage: go, setN: count }} />
       {preview != null && (
-        <Preview images={visible.map((p) => p.url)} start={preview} close={() => show(undefined)} />
+        <Preview
+          images={visible.map((p) => p.url)}
+          placeholders={visible.map((p) => p.thumbnail_url)}
+          start={preview}
+          close={() => show(undefined)}
+        />
       )}
     </Page>
   )

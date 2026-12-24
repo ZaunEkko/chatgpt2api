@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -21,6 +23,7 @@ func (h *TaskHandler) RegisterRoutes(router *gin.RouterGroup) {
 }
 
 func (h *TaskHandler) list(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	ids := []int64{}
 	for _, value := range splitQuery(c.Query("ids")) {
 		id, err := strconv.ParseInt(value, 10, 64)
@@ -38,6 +41,8 @@ func (h *TaskHandler) list(c *gin.Context) {
 	writeResult(c, gin.H{"items": result, "missing_ids": missing}, err)
 }
 func (h *TaskHandler) imageGeneration(c *gin.Context) {
+	call := h.service.StartImageLog(identity(c), c.Request.URL.Path, "image_generation")
+	defer finishRejected(c, call)
 	var body ImageGenerationRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, errors.New("请填写图片描述"))
@@ -63,10 +68,13 @@ func (h *TaskHandler) imageGeneration(c *gin.Context) {
 		writeImageInputError(c, err)
 		return
 	}
-	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, body.HistoryID, body.TurnID, "image_generation")
+	request.Studio = body.Studio.turn(request)
+	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, body.HistoryID, body.TurnID, "image_generation", call)
 	writeTask(c, item, err)
 }
 func (h *TaskHandler) imageEdit(c *gin.Context) {
+	call := h.service.StartImageLog(identity(c), c.Request.URL.Path, "image_edit")
+	defer finishRejected(c, call)
 	request, err := parseImageRequest(c, h.service.ResolveModel)
 	if err != nil {
 		writeImageInputError(c, err)
@@ -76,10 +84,22 @@ func (h *TaskHandler) imageEdit(c *gin.Context) {
 		writeError(c, http.StatusBadRequest, errors.New("image file or image_url is required"))
 		return
 	}
-	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, request.HistoryID, request.TurnID, "image_edit")
+	if raw := c.PostForm("studio"); raw != "" {
+		var studio studioImage
+		if json.Unmarshal([]byte(raw), &studio) != nil {
+			writeError(c, 400, errors.New("图片会话格式不正确"))
+			return
+		}
+		request.Studio = studio.turn(request)
+	}
+	item, err := h.service.SubmitImage(c.Request.Context(), identity(c), request, request.HistoryID, request.TurnID, "image_edit", call)
 	writeTask(c, item, err)
 }
 func writeTask(c *gin.Context, item repository.Task, err error) {
+	if errors.Is(err, repository.ErrNotFound) || errors.Is(err, repository.ErrTurnConflict) {
+		writeError(c, 409, repository.ErrTurnConflict)
+		return
+	}
 	if errors.Is(err, service.ErrModelDenied) {
 		writeError(c, 403, err)
 		return
@@ -110,16 +130,57 @@ func taskResponse(item repository.Task) gin.H {
 }
 
 type ImageGenerationRequest struct {
-	Prompt    string   `json:"prompt"`
-	Prompts   []string `json:"prompts"`
-	HistoryID *int64   `json:"history_id"`
-	TurnID    *int64   `json:"turn_id"`
-	Model     string   `json:"model"`
-	Count     int      `json:"n"`
-	Size      string   `json:"size"`
-	Quality   string   `json:"quality"`
+	Studio    *studioImage `json:"studio"`
+	Prompt    string       `json:"prompt"`
+	Prompts   []string     `json:"prompts"`
+	HistoryID *int64       `json:"history_id"`
+	TurnID    *int64       `json:"turn_id"`
+	Model     string       `json:"model"`
+	Count     int          `json:"n"`
+	Size      string       `json:"size"`
+	Quality   string       `json:"quality"`
 	// Optional output fields, same meaning as in /v1/images/generations.
 	OutputFormat      string `json:"output_format"`
 	Background        string `json:"background"`
 	OutputCompression *int   `json:"output_compression"`
+}
+
+type studioImage struct {
+	repository.StudioTurn
+	Prompt     string         `json:"prompt"`
+	Settings   map[string]any `json:"settings"`
+	References []string       `json:"references"`
+}
+
+func (s *studioImage) turn(r service.ImageRequest) *repository.StudioTurn {
+	if s == nil {
+		return nil
+	}
+	if s.RetryIndex > 0 {
+		return &s.StudioTurn
+	}
+	refs := make([]map[string]string, 0, len(r.Images))
+	for i, data := range r.Images {
+		url := ""
+		if i < len(s.References) && strings.HasPrefix(s.References[i], "/assets/") {
+			url = s.References[i]
+		}
+		if url == "" {
+			url = "data:" + http.DetectContentType(data) + ";base64," + base64.StdEncoding.EncodeToString(data)
+		}
+		refs = append(refs, map[string]string{"name": r.ImageNames[i], "url": url})
+	}
+	if s.Settings == nil {
+		s.Settings = map[string]any{}
+	}
+	if s.Prompt == "" {
+		s.Prompt = r.DisplayPrompt()
+	}
+	s.Settings["count"] = r.Count
+	s.Question = s.Prompt
+	s.Image = map[string]any{"model": r.Model, "prompt": s.Prompt, "settings": s.Settings, "references": refs}
+	if len(r.Prompts) > 0 {
+		s.Image["batch"] = map[string]any{"common": r.Prompt, "items": r.Prompts}
+	}
+	return &s.StudioTurn
 }

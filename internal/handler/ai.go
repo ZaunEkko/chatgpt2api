@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ZaunEkko/chatgpt2api/internal/protocol"
+	"github.com/ZaunEkko/chatgpt2api/internal/repository"
 	"github.com/ZaunEkko/chatgpt2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -237,7 +238,22 @@ func (h *AIHandler) chat(c *gin.Context) {
 	c.JSON(http.StatusOK, response)
 }
 
+// Log authenticated studio calls before validation. A successful task POST
+// hands the still-open log to the worker; only rejected requests end here.
+func finishRejected(c *gin.Context, call *service.CallLog) {
+	if status := c.Writer.Status(); status >= 400 {
+		call.Save("请求未通过检查", "failed", gin.H{"http_status": status, "error": http.StatusText(status)})
+	}
+}
+
 func (h *AIHandler) responses(c *gin.Context) {
+	studio := c.FullPath() == "/api/studio/responses"
+	var callLog *service.CallLog
+	if studio {
+		callLog = h.logs.NewCallLog(identity(c), c.Request.URL.Path, "", "Responses", "", time.Now())
+		defer callLog.Close()
+		defer finishRejected(c, callLog)
+	}
 	var body map[string]any
 	if err := c.ShouldBindJSON(&body); err != nil {
 		writeError(c, http.StatusBadRequest, err)
@@ -248,9 +264,28 @@ func (h *AIHandler) responses(c *gin.Context) {
 		model = "auto"
 		body["model"] = model
 	}
+	if studio {
+		callLog.Update(map[string]any{"model": model})
+	}
 	model, allowed := h.authorizeBody(c, model, body)
 	if !allowed {
 		return
+	}
+	var turn *repository.StudioTurn
+	if data, ok := body["studio"]; ok && studio {
+		delete(body, "studio")
+		meta, err := json.Marshal(data)
+		input, _ := body["input"].([]any)
+		if err != nil || json.Unmarshal(meta, &turn) != nil || turn == nil || len(input) == 0 || body["stream"] != true || h.service.IsImageModel(model) || body["_authorized_image"] != nil {
+			writeError(c, 400, errors.New("对话参数无效"))
+			return
+		}
+		last, _ := input[len(input)-1].(map[string]any)
+		if last["role"] != "user" || last["content"] == nil {
+			writeError(c, 400, errors.New("缺少提问"))
+			return
+		}
+		turn.Question = last["content"]
 	}
 	messages := protocol.MessagesFromInput(body["input"], body["instructions"])
 	if err := decodeMessageImages(c.Request.Context(), messages); err != nil {
@@ -270,7 +305,11 @@ func (h *AIHandler) responses(c *gin.Context) {
 		return
 	}
 	requestData, _ := json.Marshal(messages)
-	callLog := h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	if callLog == nil {
+		callLog = h.logs.NewCallLog(identity(c), c.Request.URL.Path, model, "Responses", string(requestData), time.Now())
+	} else {
+		callLog.SetRequest(model, string(requestData))
+	}
 	remember := func() {
 		if c.FullPath() == "/api/studio/responses" {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 3*time.Second)
@@ -309,12 +348,49 @@ func (h *AIHandler) responses(c *gin.Context) {
 	if !reserveCall(c, callLog, false) {
 		return
 	}
-	defer callLog.Close()
+	if !studio {
+		defer callLog.Close()
+	}
 	cacheKey := h.service.ProtocolCacheKey("responses/"+identity(c).ID, body, messages, stream)
 	if stream {
+		var finish func(string, bool) error
+		if turn != nil {
+			id, save, err := h.history.BeginChat(c.Request.Context(), identity(c).ID, model, *turn)
+			if err != nil {
+				if errors.Is(err, repository.ErrTurnConflict) || errors.Is(err, repository.ErrNotFound) {
+					writeError(c, 409, repository.ErrTurnConflict)
+				} else {
+					writeError(c, 500, errors.New("未能保存提问，请重试"))
+				}
+				return
+			}
+			c.Header("X-Studio-Conversation", strconv.FormatInt(id, 10))
+			// Preserve a terminal state even if writing SSE panics on disconnect.
+			finish = save
+			defer func() {
+				if finish != nil {
+					_ = finish("", true)
+				}
+			}()
+		}
 		if !search {
 			var cached []gin.H
 			if h.service.CachedProtocol(cacheKey, true, &cached) {
+				if finish != nil {
+					var answer strings.Builder
+					for _, event := range cached {
+						if event["type"] == "response.output_text.delta" {
+							value, _ := event["delta"].(string)
+							answer.WriteString(value)
+						}
+					}
+					err := finish(answer.String(), false)
+					finish = nil
+					if err != nil {
+						writeError(c, 500, errors.New("未能保存缓存回复，请刷新记录"))
+						return
+					}
+				}
 				remember()
 				startSSE(c)
 				for _, event := range cached {
@@ -360,6 +436,16 @@ func (h *AIHandler) responses(c *gin.Context) {
 				emit(gin.H{"type": "response.output_text.delta", "item_id": itemID, "output_index": outputIndex, "content_index": 0, "delta": delta})
 				return nil
 			}, callLog)
+		}
+		if finish != nil {
+			saveErr := finish(text.String(), err != nil)
+			finish = nil
+			if saveErr != nil {
+				log.Printf("save studio reply: %T", saveErr)
+				if err == nil {
+					err = errors.New("回复已收到，但未保存到历史。请复制回复后刷新。")
+				}
+			}
 		}
 		if err != nil {
 			emit(gin.H{"type": "error", "error": gin.H{"message": err.Error()}})

@@ -13,8 +13,9 @@ import (
 )
 
 type ImageHandler struct {
-	service *service.ImageService
-	slots   chan struct{}
+	service  *service.ImageService
+	slots    chan struct{}
+	previews previewCache
 }
 
 func NewImageHandler(service *service.ImageService) *ImageHandler {
@@ -34,8 +35,11 @@ func (h *ImageHandler) RegisterRoutes(router *gin.RouterGroup) {
 
 func (h *ImageHandler) image(c *gin.Context) {
 	rel := strings.TrimPrefix(c.Param("path"), "/")
+	if size := c.Query("preview"); size == "card" || size == "mini" {
+		h.preview(c, rel, size)
+		return
+	}
 	if path, err := h.service.LocalPath(rel); err == nil {
-		c.Header("Cache-Control", "private, no-store")
 		c.File(path)
 		return
 	}

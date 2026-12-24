@@ -152,6 +152,20 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	call("POST", "/v1/images/generations", b, `{"prompt":"test"}`, 403)
 	call("POST", "/v1/images/edits", a, `{"model":"codex-gpt-image-2","image_url":"https://example.invalid/test.png"}`, 403)
 	call("POST", "/api/tasks/image-generation", a, `{"model":"plus-codex-gpt-image-2","prompt":"test"}`, 403)
+	call("POST", "/api/tasks/image-edit", a, `{"model":"missing"}`, 403)
+	call("POST", "/api/studio/responses", a, `{"model":"missing","input":"test"}`, 403)
+	if len(logs.Active()) != 0 {
+		t.Fatal("rejected request stuck in monitor")
+	}
+	entries, _, err := logs.List(ctx, "", "", 1, 3)
+	if err != nil || len(entries) != 3 {
+		t.Fatal("rejected requests missing from logs", err)
+	}
+	for _, entry := range entries {
+		if entry.Status != "failed" || entry.Detail["key_id"] != id {
+			t.Fatal("missing failure or identity")
+		}
+	}
 	call("POST", "/v1/audio/speech", a, `{"input":"test"}`, 403)
 	call("POST", "/v1/messages", a, `{"model":"gpt-image-2"}`, 403)
 	call("POST", "/v1/chat/completions", a, `{"model":"text-b","messages":[]}`, 403)

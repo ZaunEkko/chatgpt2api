@@ -1,8 +1,8 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Eye, Trash2 } from 'lucide-react'
 import { api, report, formatDate, duration } from './api'
 import { Page, Pager, Icon, Modal, Preview, Refresh } from './ui'
-import { studioAsset } from './models'
+import { studioAsset, previewUrl } from './models'
 type Log = {
   id: string
   time: string
@@ -26,22 +26,18 @@ const status: Record<string, string> = {
   partial: '部分成功',
   failed: '失败',
 }
-function Pictures({ row }: { row: Log }) {
+function Pictures({ row, compact = false }: { row: Log; compact?: boolean }) {
   const [index, set] = useState<number>()
   const items = (row.detail.urls || []).map(studioAsset)
   return items.length ? (
     <div className="row">
-      {items.map((url, i) => (
+      {(compact ? items.slice(0, 3) : items).map((url, i) => (
         <button key={url + i} className="image" onClick={() => set(i)}>
           <img
             alt="预览"
             className="thumb"
             loading="lazy"
-            src={
-              url.startsWith('/assets/')
-                ? url + '?thumbnail=true'
-                : url.replace('/images/', '/image-thumbnails/')
-            }
+            src={previewUrl(url, 'mini')}
             onError={(e) => {
               const el = e.currentTarget
               if (el.getAttribute('src') !== url) el.src = url
@@ -50,7 +46,19 @@ function Pictures({ row }: { row: Log }) {
           />
         </button>
       ))}
-      {index != null && <Preview images={items} start={index} close={() => set(undefined)} />}
+      {compact && items.length > 3 && (
+        <button className="plain" onClick={() => set(3)}>
+          +{items.length - 3}
+        </button>
+      )}
+      {index != null && (
+        <Preview
+          images={items}
+          placeholders={items.map((url) => previewUrl(url, 'mini'))}
+          start={index}
+          close={() => set(undefined)}
+        />
+      )}
     </div>
   ) : (
     '—'
@@ -65,20 +73,34 @@ export default function Logs() {
     [items, rows] = useState<Log[]>([]),
     [selected, select] = useState<string[]>([]),
     [detail, open] = useState<Log>()
+  const revision = useRef(0)
   async function load() {
+    const request = ++revision.current
     const r = await api(
-      '/api/logs?' + new URLSearchParams({ page: String(page), page_size: String(n), start_date, end_date }),
+      '/api/logs?' +
+        new URLSearchParams({
+          page: String(page),
+          page_size: String(n),
+          start_date,
+          end_date,
+        }),
     )
+    if (request !== revision.current) return
     rows(r.items)
     sum(r.total)
   }
   useEffect(() => {
     select([])
     load().catch(report)
-    const timer = setInterval(() => {
+    const sync = () => {
       if (!document.hidden && page === 1) load().catch(report)
-    }, 10000)
-    return () => clearInterval(timer)
+    }
+    const timer = setInterval(sync, 5000)
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', sync)
+    }
   }, [page, n, start_date, end_date])
   async function remove(ids: string[]) {
     if (!confirm('确定删除 ' + ids.length + ' 条日志？')) return
@@ -157,7 +179,7 @@ export default function Logs() {
                   </td>
                   <td>{duration(d.duration_ms)}</td>
                   <td>
-                    <Pictures row={row} />
+                    <Pictures row={row} compact />
                   </td>
                   <td>
                     <code>{d.endpoint}</code>

@@ -28,3 +28,9 @@ export function studioAsset(url: string) {
   return url
 }
 export const settingsKey = (subject: string, kind: string) => 'studio:' + subject + ':' + kind
+
+// Never send private preview parameters to an external URL or data URI.
+export function previewUrl(url: string, size: 'mini' | 'card' = 'card') {
+  if (!/^\/(assets|images)\//.test(url) || url.includes('?')) return url
+  return url + '?preview=' + size
+}
