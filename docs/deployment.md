@@ -43,7 +43,7 @@ CHATGPT2API_BASE_URL=https://ai.example.com
 | --- | --- |
 | `.env` | `CHATGPT2API_AUTH_KEY` 覆盖 YAML 中的管理员密钥。`CHATGPT2API_LISTEN` 设置 Compose 的主机监听地址与端口，例如 `127.0.0.1:8300` |
 | `config.yaml` | 从样例复制的可写配置。按首页步骤安装时，用其中的 `api-key` 登录。大部分选项可在管理后台调整 |
-| `data/` | 默认数据库 `chatgpt2api.db` 和生成图片。图片保留天数为 0 时关闭自动删除 |
+| `data/` | 默认数据库 `chatgpt2api.db`、生成图片和 API 改图的参考图（`data/images/references/`）。图片保留天数为 0 时关闭自动删除 |
 | `updates/` | 网页下载的程序和当前启用的版本。挂载目录应可写并允许执行 |
 | `DATABASE_URL` | 可选的 PostgreSQL 或 MySQL 连接，留空使用 SQLite。示例见 [.env.example](../.env.example) |
 

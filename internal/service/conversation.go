@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"errors"
+	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ZaunEkko/chatgpt2api/internal/repository"
@@ -11,7 +14,11 @@ import (
 
 type ConversationService struct {
 	repo    *repository.Repository
+	images  *ImageService
 	started int64
+	// Held for reading while a request stores its reference images and links
+	// them to a record, and for writing while an unused one is removed.
+	references sync.RWMutex
 }
 
 // The streaming response may be disconnected by a page reload. Persist the
@@ -33,8 +40,8 @@ func (s *ConversationService) BeginChat(ctx context.Context, owner, model string
 	}, nil
 }
 
-func NewConversationService(repo *repository.Repository) *ConversationService {
-	return &ConversationService{repo: repo, started: time.Now().UnixMilli()}
+func NewConversationService(repo *repository.Repository, images *ImageService) *ConversationService {
+	return &ConversationService{repo: repo, images: images, started: time.Now().UnixMilli()}
 }
 
 func (s *ConversationService) RememberChat(ctx context.Context, owner, model string) {
@@ -96,10 +103,37 @@ func (s *ConversationService) Update(ctx context.Context, ownerID string, id int
 }
 
 func (s *ConversationService) Delete(ctx context.Context, ownerID string, id int64) (bool, error) {
-	return s.repo.DeleteConversation(ctx, ownerID, id)
+	item, err := s.repo.Conversation(ctx, ownerID, id)
+	if errors.Is(err, repository.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	removed, err := s.repo.DeleteConversation(ctx, ownerID, id)
+	if err != nil || !removed {
+		return removed, err
+	}
+	var files []repository.File
+	for _, asset := range referencedAssets(item.Messages) {
+		if file, err := s.repo.Asset(ctx, asset); err == nil {
+			files = append(files, file)
+		}
+	}
+	s.dropReferences(ctx, ownerID, files)
+	return true, nil
 }
 func (s *ConversationService) Clear(ctx context.Context, ownerID string, conversationType string) (int64, error) {
-	return s.repo.DeleteConversations(ctx, ownerID, conversationType)
+	removed, err := s.repo.DeleteConversations(ctx, ownerID, conversationType)
+	if err != nil || removed == 0 {
+		return removed, err
+	}
+	files, err := s.repo.OwnedFiles(ctx, ownerID, referenceKind)
+	if err != nil {
+		log.Printf("could not list reference images: %T", err)
+	}
+	s.dropReferences(ctx, ownerID, files)
+	return removed, nil
 }
 
 type ConversationPatch struct {
@@ -111,8 +145,9 @@ type ConversationPatch struct {
 }
 
 // Store one turn per external request, even for n>1. Persist only owner-
-// authenticated asset references: signed links expire and input files may
-// contain private data that should not be duplicated into history.
+// authenticated asset references: signed links expire. Uploaded images are kept
+// as files of the same owner, so the record shows what was edited, and are
+// removed with the last record that uses them.
 func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID string, req ImageRequest, results []ImageResult, failure error) error {
 	settings := map[string]any{"ratio": "auto", "count": req.Count, "quality": req.Quality}
 	w, h, _ := strings.Cut(strings.ToLower(req.Size), "x")
@@ -126,7 +161,9 @@ func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID strin
 		kind = "API 改图"
 	}
 	prompt := req.DisplayPrompt()
-	turn := map[string]any{"model": req.Model, "prompt": prompt, "settings": settings, "references": []any{}, "source": kind}
+	s.references.RLock()
+	defer s.references.RUnlock()
+	turn := map[string]any{"model": req.Model, "prompt": prompt, "settings": settings, "references": s.saveReferences(ctx, ownerID, req), "source": kind}
 	if req.Prompts != nil {
 		turn["batch"] = map[string]any{"common": req.Prompt, "items": req.Prompts}
 	}
@@ -143,9 +180,48 @@ func (s *ConversationService) RecordAPIImages(ctx context.Context, ownerID strin
 	if failure != nil {
 		reply["content"] = "图片请求未完成，请检查调用结果后重试。"
 	}
-	_, err := s.Create(ctx, repository.Conversation{OwnerID: ownerID, Title: kind + " · " + title(prompt), Type: "image", Model: req.Model,
+	save, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := s.Create(save, repository.Conversation{OwnerID: ownerID, Title: kind + " · " + title(prompt), Type: "image", Model: req.Model,
 		Messages: []map[string]any{{"role": "user", "content": prompt}, reply},
 		Extra:    map[string]any{"source": "api", "image_settings": settings},
 	})
 	return err
+}
+
+// saveReferences keeps the uploaded images of an API edit. The generation is
+// already paid for, so a slow or failing store only leaves an image out.
+func (s *ConversationService) saveReferences(ctx context.Context, ownerID string, req ImageRequest) []any {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	ids := make([]string, len(req.Images))
+	var wait sync.WaitGroup
+	for index, data := range req.Images {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			id, err := s.images.SaveReference(ctx, data, ownerID)
+			if err != nil {
+				log.Printf("could not save an API reference image: %T", err)
+				return
+			}
+			ids[index] = id
+		}()
+	}
+	wait.Wait()
+	references := []any{}
+	for index, id := range ids {
+		if id == "" {
+			continue
+		}
+		name := ""
+		if index < len(req.ImageNames) {
+			name = req.ImageNames[index]
+		}
+		if name == "" {
+			name = "image.png"
+		}
+		references = append(references, map[string]any{"name": name, "url": "/assets/" + id})
+	}
+	return references
 }

@@ -42,6 +42,12 @@ func (r *Repository) Files(ctx context.Context, kind string) ([]File, error) {
 	return items, err
 }
 
+func (r *Repository) OwnedFiles(ctx context.Context, ownerID, kind string) ([]File, error) {
+	var items []File
+	err := r.db.WithContext(ctx).Where("owner_id = ? AND kind = ?", ownerID, kind).Find(&items).Error
+	return items, err
+}
+
 func (r *Repository) File(ctx context.Context, path string) (File, error) {
 	var item File
 	if err := r.db.WithContext(ctx).Where("path = ?", path).First(&item).Error; err != nil {
@@ -66,8 +72,13 @@ func (r *Repository) Asset(ctx context.Context, id string) (File, error) {
 	if id == "" {
 		return f, ErrNotFound
 	}
-	err := r.db.WithContext(ctx).Where("asset_id = ?", id).First(&f).Error
-	return f, err
+	// Looking for a file that is not stored yet is normal; Find, unlike First,
+	// does not log that as a database error.
+	result := r.db.WithContext(ctx).Where("asset_id = ?", id).Limit(1).Find(&f)
+	if result.Error == nil && result.RowsAffected == 0 {
+		return f, ErrNotFound
+	}
+	return f, result.Error
 }
 func (r *Repository) RevokeLinks(ctx context.Context, id string) error {
 	return r.db.WithContext(ctx).Model(&File{}).Where("asset_id = ?", id).UpdateColumn("link_epoch", gorm.Expr("link_epoch + 1")).Error

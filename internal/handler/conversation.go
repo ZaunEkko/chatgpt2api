@@ -26,10 +26,19 @@ func (h *ConversationHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/conversations/:id", h.get)
 	router.PATCH("/conversations/:id", h.update)
 	router.DELETE("/conversations/:id", h.delete)
+	router.POST("/conversations/move", h.move)
+	router.GET("/conversation-folders", h.folders)
+	router.POST("/conversation-folders", h.saveFolder)
+	router.PATCH("/conversation-folders/:id", h.saveFolder)
+	router.DELETE("/conversation-folders/:id", h.deleteFolder)
 }
 
 func (h *ConversationHandler) list(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
+	if query := c.Query("q"); query != "" {
+		h.search(c, query)
+		return
+	}
 	conversationType := c.Query("type")
 	if conversationType != "" && !conversationTypes[conversationType] {
 		writeError(c, http.StatusUnprocessableEntity, errors.New("对话类型不正确"))
@@ -42,9 +51,99 @@ func (h *ConversationHandler) list(c *gin.Context) {
 	}
 	result := make([]gin.H, 0, len(items))
 	for _, item := range items {
-		result = append(result, gin.H{"id": item.ID, "title": item.Title, "type": item.Type})
+		result = append(result, conversationRow(item))
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func conversationRow(item repository.Conversation) gin.H {
+	return gin.H{"id": item.ID, "title": item.Title, "type": item.Type, "folder_id": item.FolderID, "updated_at": item.UpdatedAt}
+}
+
+func (h *ConversationHandler) search(c *gin.Context, query string) {
+	hits, err := h.service.Search(c.Request.Context(), identity(c).ID, query)
+	if err != nil {
+		writeError(c, http.StatusInternalServerError, err)
+		return
+	}
+	result := make([]gin.H, 0, len(hits))
+	for _, hit := range hits {
+		row := conversationRow(hit.Conversation)
+		row["snippet"] = hit.Snippet
+		result = append(result, row)
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+func (h *ConversationHandler) move(c *gin.Context) {
+	var body struct {
+		IDs      []int64 `json:"ids" binding:"min=1,max=20000"`
+		FolderID int64   `json:"folder_id" binding:"min=0"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusUnprocessableEntity, errors.New("请选择要移动的记录"))
+		return
+	}
+	moved, err := h.service.Move(c.Request.Context(), identity(c).ID, body.IDs, body.FolderID)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("这个文件夹不存在"))
+		return
+	}
+	writeResult(c, gin.H{"moved": moved}, err)
+}
+
+func folderRow(item repository.Folder) gin.H { return gin.H{"id": item.ID, "name": item.Name} }
+
+func (h *ConversationHandler) folders(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
+	items, err := h.service.Folders(c.Request.Context(), identity(c).ID)
+	result := make([]gin.H, 0, len(items))
+	for _, item := range items {
+		result = append(result, folderRow(item))
+	}
+	writeResult(c, result, err)
+}
+
+// saveFolder creates a folder, or renames the one named in the path.
+func (h *ConversationHandler) saveFolder(c *gin.Context) {
+	var id int64
+	if c.Param("id") != "" {
+		var ok bool
+		if id, ok = conversationID(c); !ok {
+			return
+		}
+	}
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		writeError(c, http.StatusUnprocessableEntity, service.ErrFolderName)
+		return
+	}
+	item, err := h.service.SaveFolder(c.Request.Context(), identity(c).ID, id, body.Name)
+	switch {
+	case errors.Is(err, service.ErrFolderName):
+		writeError(c, http.StatusUnprocessableEntity, err)
+	case errors.Is(err, repository.ErrFolderExists):
+		writeError(c, http.StatusConflict, err)
+	case errors.Is(err, repository.ErrNotFound):
+		writeError(c, http.StatusNotFound, errors.New("这个文件夹不存在"))
+	default:
+		writeResult(c, folderRow(item), err)
+	}
+}
+
+func (h *ConversationHandler) deleteFolder(c *gin.Context) {
+	id, ok := conversationID(c)
+	if !ok {
+		return
+	}
+	err := h.service.DeleteFolder(c.Request.Context(), identity(c).ID, id)
+	if errors.Is(err, repository.ErrNotFound) {
+		writeError(c, http.StatusNotFound, errors.New("这个文件夹不存在"))
+		return
+	}
+	writeResult(c, gin.H{"ok": true}, err)
 }
 
 func (h *ConversationHandler) create(c *gin.Context) {

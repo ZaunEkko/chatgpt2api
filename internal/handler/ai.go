@@ -1511,9 +1511,7 @@ func (h *AIHandler) generate(c *gin.Context, request service.ImageRequest, callL
 		return results, err
 	}
 	// Never ask a client to redo a paid generation if writing local history failed.
-	historyCtx, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 5*time.Second)
-	defer cancel()
-	if historyErr := h.history.RecordAPIImages(historyCtx, identity(c).ID, request, results, err); historyErr != nil {
+	if historyErr := h.history.RecordAPIImages(context.WithoutCancel(c.Request.Context()), identity(c).ID, request, results, err); historyErr != nil {
 		log.Printf("could not save API image history: %T", historyErr)
 		c.Header("X-Image-History", "unavailable")
 	}

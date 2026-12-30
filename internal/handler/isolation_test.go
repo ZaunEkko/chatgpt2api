@@ -43,7 +43,7 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	RegisterUpdates(admin, update.New("updates", "1.0.0"), func() { t.Fatal("unexpected restart") })
 	images := service.NewImageService(repo, cfg)
 	NewImageHandler(images).RegisterAssets(r, r.Group("/api", identity, PublicAPI), auth)
-	history := service.NewConversationService(repo)
+	history := service.NewConversationService(repo, images)
 	NewConversationHandler(history).RegisterRoutes(api)
 	accounts := service.NewAccountService(repo, nil)
 	catalog := service.NewCatalogService(accounts, nil, cfg)
@@ -178,6 +178,28 @@ func TestFreshInstallAndUserIsolation(t *testing.T) {
 	}
 	path := fmt.Sprintf("/api/conversations/%d", conv.ID)
 	call("GET", path, b, "", 404)
+	call("GET", path, a, "", 200)
+	var box struct{ ID int64 }
+	if json.Unmarshal([]byte(call("POST", "/api/conversation-folders", a, `{"name":"art"}`, 200)), &box) != nil || box.ID == 0 {
+		t.Fatal("no folder")
+	}
+	call("POST", "/api/conversation-folders", a, `{"name":"art"}`, 409)
+	call("POST", "/api/conversation-folders", a, `{"name":" "}`, 422)
+	folderPath := fmt.Sprintf("/api/conversation-folders/%d", box.ID)
+	call("PATCH", folderPath, b, `{"name":"theirs"}`, 404)
+	call("PATCH", folderPath, a, `{"name":"works"}`, 200)
+	move := fmt.Sprintf(`{"ids":[%d],"folder_id":%d}`, conv.ID, box.ID)
+	call("POST", "/api/conversations/move", b, move, 404)
+	call("POST", "/api/conversations/move", a, `{"ids":[]}`, 422)
+	call("POST", "/api/conversations/move", a, move, 200)
+	if raw := call("GET", "/api/conversations?q=mine", a, "", 200); !strings.Contains(raw, fmt.Sprintf(`"folder_id":%d`, box.ID)) {
+		t.Fatal("search should report the folder", raw)
+	}
+	if call("GET", "/api/conversations?q=mine", b, "", 200) != "[]" || call("GET", "/api/conversation-folders", b, "", 200) != "[]" {
+		t.Fatal("history leaked to another user")
+	}
+	call("DELETE", folderPath, b, "", 404)
+	call("DELETE", folderPath, a, "", 200)
 	call("GET", path, a, "", 200)
 
 	stored, err := images.SaveOwned(ctx, []byte("image bytes"), "http://localhost", service.Identity{ID: id, Role: "user"})

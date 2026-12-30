@@ -62,7 +62,7 @@ func run() int {
 	accountService := service.NewAccountService(repo, proxyService)
 	imageService := service.NewImageService(repo, cfg)
 	logService := service.NewLogService(repo)
-	conversationService := service.NewConversationService(repo)
+	conversationService := service.NewConversationService(repo, imageService)
 	catalogService := service.NewCatalogService(accountService, proxyService, cfg)
 	aiService := service.NewAIService(accountService, catalogService, imageService, logService, proxyService, cfg)
 	audioService := service.NewAudioService(accountService, logService, proxyService, cfg)

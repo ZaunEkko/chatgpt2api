@@ -11,6 +11,7 @@ import (
 type Conversation struct {
 	ID        int64          `gorm:"primaryKey"`
 	OwnerID   string         `gorm:"size:255;not null;index"`
+	FolderID  int64          `gorm:"not null;default:0;index"`
 	Title     string         `gorm:"size:255;not null"`
 	Type      string         `gorm:"size:32;not null;index"`
 	Model     string         `gorm:"size:255;not null"`
@@ -23,7 +24,7 @@ type Conversation struct {
 func (Conversation) TableName() string { return "conversations" }
 
 func (r *Repository) Conversations(ctx context.Context, ownerID string, conversationType string) ([]Conversation, error) {
-	db := r.db.WithContext(ctx).Select("id", "title", "type").Where("owner_id = ?", ownerID)
+	db := r.db.WithContext(ctx).Select("id", "title", "type", "folder_id", "updated_at").Where("owner_id = ?", ownerID)
 	if conversationType != "" {
 		db = db.Where("type = ?", conversationType)
 	}
@@ -44,7 +45,9 @@ func (r *Repository) Conversation(ctx context.Context, ownerID string, id int64)
 }
 
 func (r *Repository) SaveConversation(ctx context.Context, item Conversation) (Conversation, error) {
-	err := r.db.WithContext(ctx).Save(&item).Error
+	// Filing is changed only by MoveConversations. Saving messages must not
+	// undo a move that happened since the row was read.
+	err := r.db.WithContext(ctx).Omit("FolderID").Save(&item).Error
 	return item, err
 }
 

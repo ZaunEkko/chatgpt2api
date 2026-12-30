@@ -61,54 +61,63 @@ func (s *ImageService) saveGenerated(ctx context.Context, data []byte, baseURL s
 	if err := settings.Validate(); err != nil {
 		return StoredImage{}, err
 	}
-	local := settings.Local()
 	width, height := imageSize(data)
-	item := repository.File{OwnerID: owner.ID, AssetID: id, Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: contentType, Storage: "local", Local: local, Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
+	item := repository.File{OwnerID: owner.ID, AssetID: id, Path: rel, Kind: "image", Name: filepath.Base(rel), Date: now.Format("2006-01-02"), Size: int64(len(data)), ContentType: contentType, Storage: "local", Local: settings.Local(), Width: width, Height: height, CreatedAt: now.Format("2006-01-02 15:04:05")}
 	link, err := s.Link(ctx, item, baseURL, 3600)
 	if err != nil {
 		return StoredImage{}, err
 	}
+	if err = s.store(ctx, settings, &item, data, func() error { return s.repo.SaveGeneratedFile(ctx, item, day) }); err != nil {
+		return StoredImage{}, err
+	}
+	return StoredImage{AssetID: id, Rel: rel, URL: link, Storage: item.Storage, Size: item.Size}, nil
+}
+
+// store writes the bytes to the configured places, then calls save to record
+// them. Nothing is left behind when a step fails.
+func (s *ImageService) store(ctx context.Context, settings config.ImageStorage, item *repository.File, data []byte, save func() error) error {
 	var remote *imageRemote
+	var err error
 	if settings.Remote() != "" {
 		remote, err = newImageRemote(settings)
 		if err != nil {
-			return StoredImage{}, err
+			return err
 		}
-		if err = remote.put(ctx, &item, data); err != nil {
-			return StoredImage{}, err
+		if err = remote.put(ctx, item, data); err != nil {
+			return err
 		}
 	}
 	// Only publish a new file after both storage writes succeed.
 	persisted := false
 	defer func() {
 		if !persisted && remote != nil {
-			_ = remote.remove(context.WithoutCancel(ctx), item)
+			_ = remote.remove(context.WithoutCancel(ctx), *item)
 		}
 	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if local {
-		path, err := s.path(rel)
+	if item.Local {
+		path, err := s.path(item.Path)
 		if err != nil {
-			return StoredImage{}, err
+			return err
 		}
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-			return StoredImage{}, err
+			return err
 		}
 		if err := os.WriteFile(path, data, 0644); err != nil {
-			return StoredImage{}, err
+			return err
 		}
 	}
-	if err = s.repo.SaveGeneratedFile(ctx, item, day); err != nil {
-		if local {
-			if path, pathErr := s.path(rel); pathErr == nil {
+	if err = save(); err != nil {
+		if item.Local {
+			if path, pathErr := s.path(item.Path); pathErr == nil {
 				os.Remove(path)
 			}
 		}
-		return StoredImage{}, err
+		return err
 	}
 	persisted = true
-	return StoredImage{AssetID: id, Rel: rel, URL: link, Storage: item.Storage, Size: item.Size}, nil
+	return nil
 }
 
 func (s *ImageService) Bytes(ctx context.Context, rel string) ([]byte, error) {
@@ -211,6 +220,9 @@ func (s *ImageService) List(ctx context.Context, baseURL string, query string, s
 		return nil, err
 	}
 	for _, file := range local {
+		if isReference(file.rel) {
+			continue
+		}
 		if _, ok := indexed[file.rel]; ok {
 			continue
 		}
@@ -376,6 +388,9 @@ func (s *ImageService) Sync(ctx context.Context) (map[string]int, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if isReference(file.rel) {
+			continue
+		}
 		item, exists := indexed[file.rel]
 		if (remote.s3 != nil && item.S3Key != "") || (remote.dav != nil && item.WebDAV) {
 			skipped++
@@ -464,7 +479,8 @@ func (s *ImageService) Cleanup(ctx context.Context, targetMB int64, dryRun bool)
 		return nil, err
 	}
 	// localImages already skips thumbnails and non-image files, and the
-	// directory only holds generated images, so every format can be freed.
+	// directory only holds generated images and API reference images, so
+	// every format can be freed.
 	sort.Slice(items, func(i, j int) bool { return items[i].info.ModTime().Before(items[j].info.ModTime()) })
 	removed, freed := 0, int64(0)
 	for _, item := range items {

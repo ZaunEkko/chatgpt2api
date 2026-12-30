@@ -1,22 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   SlidersHorizontal,
-  SquarePen,
-  Trash2,
   PanelLeft,
   RefreshCw,
   Plus,
   ArrowUp,
-  MessageSquare,
-  Image,
-  AudioLines,
   Globe,
   Download,
   ImagePlus,
   X,
   Copy,
   RotateCcw,
-  History,
 } from 'lucide-react'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
@@ -25,6 +19,8 @@ import { studioAsset, previewUrl, settingsKey, preferred, imageLabel, type Model
 import { Icon, Select, Tabs, Preview, Modal } from './ui'
 import { imagePlan, imagePayload, type Batch } from './imagePlan'
 import { Parameters, RecordAudio, initial, type Params } from './Composer'
+import History, { icons } from './History'
+import { uploads, uploadsLost, type Folder, type Row } from './records'
 import brand from './logo.png'
 type Mode = 'chat' | 'image' | 'speech' | 'transcription'
 type Ref = { name: string; url: string }
@@ -56,7 +52,6 @@ type Message = {
   interrupted?: boolean
   pending_chat?: string
 }
-type Row = { id: number; type: Mode; title: string; model?: string }
 type Entry = Row & { messages: Message[] }
 type Task = {
   id: number
@@ -86,12 +81,6 @@ const render = (value: string) =>
   })
 const photo = (p: Part) =>
   studioAsset((p.type === 'image_url' ? p.image_url?.url : p.type === 'image_task' ? p.url : '') || '')
-const icons = {
-  chat: MessageSquare,
-  image: Image,
-  speech: AudioLines,
-  transcription: AudioLines,
-}
 const titles = {
   chat: '今天想聊点什么？',
   image: '把想法变成画面',
@@ -151,6 +140,7 @@ export default function Studio({ user }: { user: Session }) {
   const admin = user.role === 'admin',
     subject = user.role + ':' + user.subjectId
   const [list, rows] = useState<Row[]>([]),
+    [folders, setFolders] = useState<Folder[]>([]),
     [entry, show] = useState<Entry>(),
     [mode, switchMode] = useState<Mode>('chat'),
     [model, choose] = useState(''),
@@ -223,8 +213,14 @@ export default function Studio({ user }: { user: Session }) {
   }
   async function refresh() {
     const id = ++revision.current
-    const data = await api<Row[]>('/api/conversations')
-    if (id === revision.current) rows(data)
+    const [data, boxes] = await Promise.all([
+      api<Row[]>('/api/conversations'),
+      api<Folder[]>('/api/conversation-folders'),
+    ])
+    if (id === revision.current) {
+      rows(data)
+      setFolders(boxes)
+    }
     return data
   }
   async function updateBudget() {
@@ -406,7 +402,7 @@ export default function Studio({ user }: { user: Session }) {
     }
   }
   async function remove(row?: Row) {
-    if (!confirm(row ? '确定删除这条创作记录？' : '清空全部创作记录？')) return
+    if (!confirm(row ? '确定删除这条创作记录？' : '清空全部创作记录？文件夹里的记录也会删除。')) return
     await api('/api/conversations' + (row ? '/' + row.id : ''), undefined, 'DELETE')
     if (!row || current.current === row.id) {
       activate()
@@ -721,45 +717,17 @@ export default function Studio({ user }: { user: Session }) {
   return (
     <div className={'studio' + (side ? ' sideopen' : '')}>
       {side && <div className="scrim" onClick={() => toggle(false)} />}
-      <aside className="history">
-        <button className="new" disabled={busy} onClick={() => select()}>
-          <SquarePen />
-          新建
-        </button>
-        <header>
-          <small>记录 {list.length}</small>
-          <div className="row">
-            <Icon label="刷新记录" onClick={() => refresh().catch(report)}>
-              <RefreshCw />
-            </Icon>
-            <Icon label="清空" disabled={busy || !list.length} onClick={() => remove().catch(report)}>
-              <Trash2 />
-            </Icon>
-          </div>
-        </header>
-        <div className="records">
-          {list.map((row) => {
-            const I = icons[row.type] || MessageSquare
-            return (
-              <div key={row.id} className="row" aria-current={row.id === entry?.id ? 'true' : undefined}>
-                <button className="plain grow" disabled={busy} onClick={() => select(row).catch(report)}>
-                  <I />
-                  <span className="truncate">{row.title}</span>
-                </button>
-                <Icon label="删除" disabled={busy} onClick={() => remove(row).catch(report)}>
-                  <X />
-                </Icon>
-              </div>
-            )
-          })}
-          {!list.length && (
-            <div className="empty">
-              <History />
-              暂无记录
-            </div>
-          )}
-        </div>
-      </aside>
+      <History
+        rows={list}
+        folders={folders}
+        active={entry?.id}
+        busy={busy}
+        subject={subject}
+        refresh={refresh}
+        open={(row) => select(row).catch(report)}
+        create={() => select()}
+        remove={(row) => remove(row).catch(report)}
+      />
       <div
         className={'canvas' + (entry ? '' : ' blank')}
         onDragOver={(e) => e.preventDefault()}
@@ -783,7 +751,11 @@ export default function Studio({ user }: { user: Session }) {
             <div className="thread">
               {entry.messages.map((m, i) => {
                 const content = text(m),
-                  pics = parts(m).map(photo).filter(Boolean),
+                  sent = uploads(entry.messages, i),
+                  items: Part[] = sent.length
+                    ? sent.map((r) => ({ type: 'image_url', image_url: { url: r.url }, name: r.name }))
+                    : parts(m),
+                  pics = items.map(photo).filter(Boolean),
                   turn = m.image_turn
                 return (
                   <div key={i} className={'msg ' + m.role}>
@@ -816,9 +788,9 @@ export default function Studio({ user }: { user: Session }) {
                           dangerouslySetInnerHTML={{ __html: render(content) }}
                         />
                       ))}
-                    {parts(m).length > 0 && (
+                    {items.length > 0 && (
                       <div className="media">
-                        {parts(m).map((p, j) => {
+                        {items.map((p, j) => {
                           const url = photo(p)
                           if (url)
                             return (
@@ -887,7 +859,7 @@ export default function Studio({ user }: { user: Session }) {
                                 ) : (
                                   <>
                                     <p>{p.error || '图片生成失败'}</p>
-                                    {turn && turn.source !== 'API 改图' && (
+                                    {turn && (turn.source !== 'API 改图' || turn.references.length > 0) && (
                                       <button disabled={busy} onClick={() => retry(i, p, turn).catch(report)}>
                                         <RotateCcw />
                                         重新生成这一张
@@ -916,6 +888,7 @@ export default function Studio({ user }: { user: Session }) {
                         })}
                       </div>
                     )}
+                    {uploadsLost(entry.messages, i) && <small>这次请求的参考图没有保存。</small>}
                     {m.pending_chat && <Waiting label="正在获取回复" />}
                     {m.interrupted && content && !content.startsWith('请求未完成') && (
                       <small>回复中断，以上为已收到的内容。</small>
